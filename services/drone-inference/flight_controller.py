@@ -12,17 +12,17 @@ class FlightController:
 
     def __init__(self):
         # Proportional velocity gains (used via PIDController with Ki=0, Kd=0 for interface compatibility)
-        self.throttle_pid = PIDController(Kp=1.8, Ki=0.0, Kd=0.2, integral_limit=0.2, integral_min=-0.2, d_alpha=0.5)
+        self.throttle_pid = PIDController(Kp=12.0, Ki=0.0, Kd=0.5, integral_limit=0.2, integral_min=-0.2, d_alpha=0.5)
         self.roll_pid = PIDController(Kp=1.2, Ki=0.0, Kd=0.1, integral_limit=0.2, integral_min=-0.2, d_alpha=0.5)
         self.pitch_pid = PIDController(Kp=1.2, Ki=0.0, Kd=0.1, integral_limit=0.2, integral_min=-0.2, d_alpha=0.5)
         self.yaw_pid = PIDController(Kp=0.5, Ki=0.0, Kd=0.1, integral_limit=0.2, integral_min=-0.2)
 
         # In iNAV NAV ALTHOLD, 1500 PWM is zero vertical velocity (hold altitude)
         self.hover_throttle = 1500.0
-        self.min_throttle = 1350.0
-        self.max_throttle = 1650.0
-        self.max_climb_correction = 120.0
-        self.max_descent_correction = -120.0
+        self.min_throttle = 1300.0
+        self.max_throttle = 1750.0
+        self.max_climb_correction = 240.0
+        self.max_descent_correction = -180.0
 
         # iNAV deadbands (matching CLI: alt_hold_deadband = 40, pos_hold_deadband = 25)
         self.inav_thr_deadband = 40.0
@@ -40,7 +40,7 @@ class FlightController:
         # 2-stage soft takeoff (ANGLE ramp below 0.08m before engaging NAV ALTHOLD/SURFACE)
         self.takeoff_alt_threshold_m = 0.08
         self.takeoff_start_throttle = 1200.0
-        self.takeoff_max_throttle = 1600.0
+        self.takeoff_max_throttle = 1620.0
         self.takeoff_ramp_rate = 150.0  # PWM per second
 
         self.ref_alt_norm = None
@@ -118,7 +118,8 @@ class FlightController:
             thr_corr = 0.0
         else:
             raw_thr_corr = float(np.clip(100.0 * thr_out, self.max_descent_correction, self.max_climb_correction))
-            thr_corr = self._apply_deadband_offset(raw_thr_corr, self.inav_thr_deadband, self.max_climb_correction)
+            max_mag = self.max_climb_correction if raw_thr_corr >= 0.0 else abs(self.max_descent_correction)
+            thr_corr = self._apply_deadband_offset(raw_thr_corr, self.inav_thr_deadband, max_mag)
         rc_throttle = self.hover_throttle + thr_corr
 
         # 2. Horizontal Velocity Commands (Roll/Pitch around 1500 PWM)

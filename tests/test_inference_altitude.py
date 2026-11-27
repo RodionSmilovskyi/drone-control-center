@@ -81,7 +81,7 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertLess(rc_down[2], 1500 - int(self.fc.inav_thr_deadband))
 
     def test_climb_and_descent_velocity_bounds(self):
-        # Extreme climb command clamps to 1500 + 120 = 1620
+        # Extreme climb command clamps to 1500 + 240 = 1740
         self.fc.reset()
         self.fc.ref_alt_norm = 0.0
         high_action = np.array([2.5 / MAX_ALTITUDE, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -89,7 +89,7 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertEqual(rc[0], self.fc.hover_throttle + self.fc.max_climb_correction)
         self.assertLessEqual(rc[0], self.fc.max_throttle)
 
-        # Extreme descent command clamps to 1500 - 120 = 1380
+        # Extreme descent command clamps to 1500 - 180 = 1320
         self.fc.reset()
         self.fc.ref_alt_norm = 0.0
         low_action = np.array([0.1 / MAX_ALTITUDE, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -140,16 +140,16 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertEqual(rc_step1, [1500, 1500, 1208, 1500, 1800, 1000])
         self.assertFalse(self.fc.airborne)
 
-        # Continue ramping for 4.0s -> caps cleanly at takeoff_max_throttle (1600 PWM)
+        # Continue ramping for 4.0s -> caps cleanly at takeoff_max_throttle (1620 PWM)
         for _ in range(80):
             rc_cap = handle_ai(obs_ground, self.fc, dt=0.05, desired_shift_z=0.2)
-        self.assertEqual(rc_cap, [1500, 1500, 1600, 1500, 1800, 1000])
+        self.assertEqual(rc_cap, [1500, 1500, 1620, 1500, 1800, 1000])
 
         # Stage 2 handoff: crossing 0.08m latches airborne=True, records liftoff_throttle, sets AUX2=1800
         obs_air = np.array([0.085, 1.5, 0.0, 0.0, 0.0, 0.0, 101.0, 0.0, 0.0], dtype=np.float64)
         rc_handoff = handle_ai(obs_air, self.fc, dt=0.033, desired_shift_z=0.2)
         self.assertTrue(self.fc.airborne)
-        self.assertEqual(self.fc.liftoff_throttle, 1600.0)
+        self.assertEqual(self.fc.liftoff_throttle, 1620.0)
         self.assertEqual(rc_handoff[4], 1800)
         self.assertEqual(rc_handoff[5], 1800)
 
