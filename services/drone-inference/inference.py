@@ -50,33 +50,59 @@ def handle_ai(
     desired_shift_z: float = DEFAULT_SHIFT_Z,
     desired_shift_x: float = DEFAULT_SHIFT_X,
     desired_shift_y: float = DEFAULT_SHIFT_Y,
+    logger=None,
 ) -> list:
     """
-    Mode: AI. Returns RC commands from FlightController with dynamic 3D shift targets in [-1, 1].
-    desired_shift_z is a fraction of MAX_ALTITUDE in [-1, 1].
-    desired_shift_x and desired_shift_y are fractions of MAX_XY_SHIFT in [-1, 1].
+    Mode: AI. Implements 2-stage soft takeoff followed by iNAV velocity-stick control.
+    Stage 1 (alt < 0.08m before liftoff): gentle ANGLE-mode throttle ramp with AUX2=1000
+      to prevent iNAV NAV ALTHOLD/SURFACE ground integrator windup.
+    Stage 2 (airborne): FlightController velocity RC around 1500 PWM with AUX2=1800.
     Format: ['roll', 'pitch', 'throttle', 'yaw', 'aux1', 'aux2']
     """
     # 1. Clamp desired shifts to [-1, 1]
     shift_z = float(np.clip(desired_shift_z, -1.0, 1.0))
     shift_x = float(np.clip(desired_shift_x, -1.0, 1.0))
     shift_y = float(np.clip(desired_shift_y, -1.0, 1.0))
-    
+
+    # 2. Normalize current sensor altitude obs[0] to [0, 1] and horizontal shifts obs[2], obs[3] to [-1, 1]
+    current_alt_m = float(obs[0])
+    current_alt_norm = float(np.clip(current_alt_m / MAX_ALTITUDE, 0.0, 1.0))
+    if fc.ref_alt_norm is None:
+        fc.ref_alt_norm = current_alt_norm
+
+    # Stage 1: Soft ANGLE-mode liftoff before engaging iNAV NAV ALTHOLD/POSHOLD/SURFACE
+    if not fc.airborne:
+        if current_alt_m >= fc.takeoff_alt_threshold_m:
+            fc.airborne = True
+            if fc.liftoff_throttle is None and fc.takeoff_throttle > fc.takeoff_start_throttle:
+                fc.liftoff_throttle = fc.takeoff_throttle
+                if logger is not None:
+                    logger.info(
+                        f"Soft takeoff complete at alt={current_alt_m:.3f}m, "
+                        f"liftoff_thr={int(round(fc.liftoff_throttle))} PWM -> engaging NAV modes (AUX2=1800)"
+                    )
+        else:
+            if shift_z <= 0.0:
+                return [1500, 1500, 900, 1500, 1800, 1000]
+            fc.takeoff_throttle = min(
+                fc.takeoff_throttle + fc.takeoff_ramp_rate * dt,
+                fc.takeoff_max_throttle,
+            )
+            return [1500, 1500, int(round(fc.takeoff_throttle)), 1500, 1800, 1000]
+
     # High-level action: [desired_shift_z, desired_shift_x, desired_shift_y, desired_yaw]
     high_level_action = np.array([shift_z, shift_x, shift_y, 0.0], dtype=np.float32)
-    
-    # 2. Normalize current sensor altitude obs[0] to [0, 1] and horizontal shifts obs[2], obs[3] to [-1, 1]
-    current_alt_norm = float(np.clip(obs[0] / MAX_ALTITUDE, 0.0, 1.0))
+
     current_shift_x_norm = float(np.clip(obs[2] / MAX_XY_SHIFT, -1.0, 1.0))
     current_shift_y_norm = float(np.clip(obs[3] / MAX_XY_SHIFT, -1.0, 1.0))
     current_state = np.array([current_alt_norm, current_shift_x_norm, current_shift_y_norm, 0.0], dtype=np.float32)
-    
+
     # 3. Compute low-level RC commands (4 channels: throttle, roll, pitch, yaw)
     low_level_rc = fc.compute_rc_commands(high_level_action, current_state, dt=dt)
-    
+
     # reorder to [roll, pitch, throttle, yaw, aux1, aux2]
     rc_throttle, rc_roll, rc_pitch, rc_yaw = low_level_rc.tolist()
-    
+
     return [int(rc_roll), int(rc_pitch), int(rc_throttle), int(rc_yaw), 1800, 1800]
 
 def main():
@@ -239,7 +265,9 @@ def main():
                 if current_mode == "armed":
                     rc_commands = handle_armed(obs, fc)
                 elif current_mode == "ai":
-                    rc_commands = handle_ai(obs, fc, dt, desired_shift_z, desired_shift_x, desired_shift_y)
+                    rc_commands = handle_ai(
+                        obs, fc, dt, desired_shift_z, desired_shift_x, desired_shift_y, logger=logger
+                    )
                 else:
                     rc_commands = handle_disarmed(obs, fc)
 

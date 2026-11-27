@@ -37,9 +37,18 @@ class FlightController:
         self.max_yaw_correction = 50.0
         self.xy_airborne_threshold_norm = 0.050 / 3.0
 
+        # 2-stage soft takeoff (ANGLE ramp below 0.08m before engaging NAV ALTHOLD/SURFACE)
+        self.takeoff_alt_threshold_m = 0.08
+        self.takeoff_start_throttle = 1200.0
+        self.takeoff_max_throttle = 1600.0
+        self.takeoff_ramp_rate = 150.0  # PWM per second
+
         self.ref_alt_norm = None
         self.ref_shift_x_norm = None
         self.ref_shift_y_norm = None
+        self.airborne = False
+        self.takeoff_throttle = self.takeoff_start_throttle
+        self.liftoff_throttle = None
         self.reset()
 
     def reset(self):
@@ -50,6 +59,9 @@ class FlightController:
         self.ref_alt_norm = None
         self.ref_shift_x_norm = None
         self.ref_shift_y_norm = None
+        self.airborne = False
+        self.takeoff_throttle = self.takeoff_start_throttle
+        self.liftoff_throttle = None
 
     @staticmethod
     def _apply_deadband_offset(correction: float, deadband: float, max_mag: float) -> float:
