@@ -7,6 +7,13 @@ from yamspy import MSPy
 
 MSP2_SENSOR_RANGEFINDER = 0x1F01
 MSP2_SENSOR_OPTICALFLOW = 0x1F02
+MSP2_SENSOR_BARO = 0x1F05
+
+
+def altitude_to_pressure_pa(altitude_m: float) -> float:
+    """Converts altitude above ground (meters) to standard ISA pressure (Pascals) for MSP2_SENSOR_BARO."""
+    safe_alt_m = max(0.0, float(altitude_m))
+    return 101325.0 * (1.0 - safe_alt_m / 44330.0) ** 5.255
 
 class FCReal:
     """Real provider for the flight controller using MSPy over a serial connection."""
@@ -92,8 +99,8 @@ class FCReal:
 
     def send_sensors(self, altitude_m: float, raw_dx: float, raw_dy: float):
         """
-        Forwards rangefinder altitude and optical flow pixel deltas to iNAV via MSPv2.
-        IMPORTANT: Do NOT call receive_msg() after send_RAW_msg() for 0x1F01/0x1F02
+        Forwards rangefinder altitude, optical flow deltas, and virtual barometer pressure to iNAV via MSPv2.
+        IMPORTANT: Do NOT call receive_msg() after send_RAW_msg() for 0x1F01/0x1F02/0x1F05
         because iNAV returns MSP_RESULT_NO_REPLY for sensor injection frames.
         """
         if not self.board:
@@ -110,6 +117,12 @@ class FCReal:
             # 2. Optical Flow (0x1F02): <Bii (uint8 quality, int32 motionX, int32 motionY)
             of_payload = struct.pack("<Bii", 255, int(round(raw_dx)), int(round(raw_dy)))
             self.board.send_RAW_msg(MSP2_SENSOR_OPTICALFLOW, data=list(of_payload))
+
+            # 3. Barometer (0x1F05): <BIfh (uint8 instance, uint32 timeMs, float pressurePa, int16 temp_cC)
+            time_ms = int(time.monotonic() * 1000.0) & 0xFFFFFFFF
+            pressure_pa = altitude_to_pressure_pa(altitude_m)
+            baro_payload = struct.pack("<BIfh", 0, time_ms, pressure_pa, 2500)
+            self.board.send_RAW_msg(MSP2_SENSOR_BARO, data=list(baro_payload))
         except Exception as e:
             self.logger.error(f"send_sensors error: {e}")
 

@@ -1,0 +1,93 @@
+import logging
+import os
+import struct
+import sys
+import unittest
+from unittest.mock import MagicMock
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../services/drone-fc")))
+
+_added_yamspy_stub = False
+if "yamspy" not in sys.modules:
+    try:
+        import yamspy  # noqa: F401
+    except ImportError:
+        _yamspy_stub = MagicMock()
+        sys.modules["yamspy"] = _yamspy_stub
+        _added_yamspy_stub = True
+
+import fc_real  # noqa: E402
+
+
+def tearDownModule():
+    if _added_yamspy_stub and "yamspy" in sys.modules:
+        del sys.modules["yamspy"]
+
+
+class TestFCBaroMSP(unittest.TestCase):
+    def _make_fc(self):
+        fc = fc_real.FCReal.__new__(fc_real.FCReal)
+        fc.logger = logging.getLogger("test-fc-real")
+        fc.board = MagicMock()
+        return fc
+
+    def test_altitude_to_pressure_pa(self):
+        self.assertAlmostEqual(fc_real.altitude_to_pressure_pa(0.0), 101325.0, places=5)
+        self.assertAlmostEqual(fc_real.altitude_to_pressure_pa(-0.5), 101325.0, places=5)
+
+        for alt_m in (0.40, 1.50):
+            pressure_pa = fc_real.altitude_to_pressure_pa(alt_m)
+            recovered_alt_m = 44330.0 * (1.0 - (pressure_pa / 101325.0) ** 0.190295)
+            self.assertAlmostEqual(recovered_alt_m, alt_m, delta=0.001)
+
+    def test_send_sensors_valid_altitude_packs_rf_of_and_baro(self):
+        fc = self._make_fc()
+        fc.send_sensors(0.40, 3.2, -1.8)
+
+        calls = fc.board.send_RAW_msg.call_args_list
+        self.assertEqual(len(calls), 3)
+
+        # 1. Rangefinder (0x1F01)
+        rf_cmd = calls[0].args[0]
+        rf_data = bytes(calls[0].kwargs["data"])
+        self.assertEqual(rf_cmd, 0x1F01)
+        self.assertEqual(struct.unpack("<Bi", rf_data), (255, 400))
+
+        # 2. Optical Flow (0x1F02)
+        of_cmd = calls[1].args[0]
+        of_data = bytes(calls[1].kwargs["data"])
+        self.assertEqual(of_cmd, 0x1F02)
+        self.assertEqual(struct.unpack("<Bii", of_data), (255, 3, -2))
+
+        # 3. Barometer (0x1F05)
+        baro_cmd = calls[2].args[0]
+        baro_data = bytes(calls[2].kwargs["data"])
+        self.assertEqual(baro_cmd, 0x1F05)
+        self.assertEqual(len(baro_data), 11)
+        instance, _time_ms, pressure_pa, temp_cc = struct.unpack("<BIfh", baro_data)
+        self.assertEqual(instance, 0)
+        self.assertAlmostEqual(pressure_pa, fc_real.altitude_to_pressure_pa(0.40), delta=0.05)
+        self.assertEqual(temp_cc, 2500)
+
+    def test_send_sensors_zero_altitude_keeps_baro_alive(self):
+        fc = self._make_fc()
+        fc.send_sensors(0.0, 0.0, 0.0)
+
+        calls = fc.board.send_RAW_msg.call_args_list
+        self.assertEqual(len(calls), 3)
+
+        # 1. Rangefinder reports out-of-range below 0.005m
+        self.assertEqual(calls[0].args[0], 0x1F01)
+        self.assertEqual(struct.unpack("<Bi", bytes(calls[0].kwargs["data"])), (0, -1))
+
+        # 3. Barometer stays alive at ground baseline 101325.0 Pa
+        self.assertEqual(calls[2].args[0], 0x1F05)
+        baro_data = bytes(calls[2].kwargs["data"])
+        instance, _time_ms, pressure_pa, temp_cc = struct.unpack("<BIfh", baro_data)
+        self.assertEqual(instance, 0)
+        self.assertAlmostEqual(pressure_pa, 101325.0, delta=0.05)
+        self.assertEqual(temp_cc, 2500)
+
+
+if __name__ == "__main__":
+    unittest.main()

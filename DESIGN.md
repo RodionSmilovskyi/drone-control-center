@@ -132,9 +132,10 @@ drone-control-center/
 #### C. `drone-fc` (`services/drone-fc/`)
 - **Execution Rate:** 100 Hz RC loop with event-driven / 20 Hz keepalive MSPv2 sensor forwarding.
 - **Hardware Interface:** Communicates with iNAV (or Betaflight) via serial using MultiWii Serial Protocol (MSP/MSPv2) via `yamspy.MSPy`. Features dynamic serial port detection (`/dev/ttyACM*`, `/dev/ttyUSB*`), multi-attempt initialization with DTR settle times to survive service restarts (using MSPv1 init queries only to avoid `yamspy 0.3.3` MSPv2 `receive_msg()` CRC8 parsing issues), and safe disarm sequence upon shutdown.
-- **MSPv2 Sensor Bridge (`send_sensors`):** Reads `drone_sensor_data` (`9 x float64`, 72 bytes) from Shared Memory and forwards rangefinder and optical flow frames to iNAV whenever `obs[6]` (`timestamp`) updates or at least every `0.05s` (20 Hz keepalive; sending `0, 0` optical flow deltas on keepalive repeats):
+- **MSPv2 Sensor Bridge (`send_sensors`):** Reads `drone_sensor_data` (`9 x float64`, 72 bytes) from Shared Memory and forwards rangefinder, optical flow, and virtual barometer frames to iNAV whenever `obs[6]` (`timestamp`) updates or at least every `0.05s` (20 Hz keepalive; sending `0, 0` optical flow deltas on keepalive repeats):
   - `MSP2_SENSOR_RANGEFINDER` (`0x1F01`, `<Bi`): `quality = 255`, `distance_mm` when `altitude_m > 0.005m` (else `quality = 0, -1`).
   - `MSP2_SENSOR_OPTICALFLOW` (`0x1F02`, `<Bii`): `quality = 255`, rounded `raw_dx`, `raw_dy`.
+  - `MSP2_SENSOR_BARO` (`0x1F05`, `<BIfh`): `instance = 0`, monotonic `timeMs`, ISA pressure (Pascals) from `altitude_m` via `altitude_to_pressure_pa()`, and `temp = 2500` (25.00 °C), replacing the drifting onboard `DPS310` barometer (`baro_hardware = MSP`).
   - Sent fire-and-forget via `send_RAW_msg` without `receive_msg()` because iNAV returns `MSP_RESULT_NO_REPLY` for `0x1F00..0x1FFF` sensor injection commands.
 - **Output:** Dispatches raw RC channels `send_RAW_RC`, streams MSPv2 sensor frames, and maintains connection alive to avoid flight controller failsafe timeouts.
 - **iNAV 9.1.0 Firmware Configuration (`SPEEDYBEEF405MINI`, backup in [`docs/inav_9.1.0_diff_all.txt`](file:///home/rodion/projects/drone-control-center/docs/inav_9.1.0_diff_all.txt)):**
