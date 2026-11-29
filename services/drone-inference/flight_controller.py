@@ -11,25 +11,26 @@ class FlightController:
     """
 
     def __init__(self):
-        # Proportional velocity gains (used via PIDController with Ki=0, Kd=0 for interface compatibility)
-        self.throttle_pid = PIDController(Kp=12.0, Ki=0.0, Kd=0.5, integral_limit=0.2, integral_min=-0.2, d_alpha=0.5)
-        self.roll_pid = PIDController(Kp=1.2, Ki=0.0, Kd=0.1, integral_limit=0.2, integral_min=-0.2, d_alpha=0.5)
-        self.pitch_pid = PIDController(Kp=1.2, Ki=0.0, Kd=0.1, integral_limit=0.2, integral_min=-0.2, d_alpha=0.5)
+        # Outer-loop PD velocity gains around iNAV NAV ALTHOLD / NAV POSHOLD
+        self.throttle_pid = PIDController(Kp=8.0, Ki=0.0, Kd=4.0, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
+        self.roll_pid = PIDController(Kp=1.0, Ki=0.0, Kd=0.25, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
+        self.pitch_pid = PIDController(Kp=1.0, Ki=0.0, Kd=0.25, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
         self.yaw_pid = PIDController(Kp=0.5, Ki=0.0, Kd=0.1, integral_limit=0.2, integral_min=-0.2)
 
         # In iNAV NAV ALTHOLD, 1500 PWM is zero vertical velocity (hold altitude)
         self.hover_throttle = 1500.0
-        self.min_throttle = 1300.0
-        self.max_throttle = 1750.0
-        self.max_climb_correction = 240.0
-        self.max_descent_correction = -180.0
+        self.min_throttle = 1350.0
+        self.max_throttle = 1700.0
+        self.max_climb_correction = 160.0
+        self.max_descent_correction = -120.0
 
-        # iNAV deadbands (matching CLI: alt_hold_deadband = 40, pos_hold_deadband = 25)
-        self.inav_thr_deadband = 40.0
-        self.inav_rp_deadband = 25.0
+        # iNAV deadbands (matching CLI: alt_hold_deadband = 20, pos_hold_deadband = 10)
+        self.inav_thr_deadband = 20.0
+        self.inav_rp_deadband = 10.0
 
-        # Arrival position tolerances (normalized): 3cm vertical (0.03/3.0 = 0.01), 3cm horizontal (0.03/1.0 = 0.03)
-        self.alt_arrival_tol_norm = 0.010
+        # Arrival tolerances (normalized): 4cm vertical (0.04/3.0), 9cm/s vertical settle, 3cm horizontal (0.03/1.0)
+        self.alt_arrival_tol_norm = 0.04 / 3.0
+        self.alt_settle_vel_norm = 0.09 / 3.0
         self.xy_arrival_tol_norm = 0.030
 
         # Max velocity stick deflection on Roll/Pitch (±80 PWM beyond 1500)
@@ -40,7 +41,7 @@ class FlightController:
         # 2-stage soft takeoff (ANGLE ramp below 0.08m before engaging NAV ALTHOLD/SURFACE)
         self.takeoff_alt_threshold_m = 0.08
         self.takeoff_start_throttle = 1200.0
-        self.takeoff_max_throttle = 1620.0
+        self.takeoff_max_throttle = 1660.0
         self.takeoff_ramp_rate = 150.0  # PWM per second
 
         self.ref_alt_norm = None
@@ -64,9 +65,14 @@ class FlightController:
         self.liftoff_throttle = None
 
     @staticmethod
-    def _apply_deadband_offset(correction: float, deadband: float, max_mag: float) -> float:
+    def _apply_deadband_offset(
+        correction: float,
+        deadband: float,
+        max_mag: float,
+        min_threshold: float = 3.0,
+    ) -> float:
         """Maps a non-zero correction outside iNAV's RC deadband so gentle commands are not ignored."""
-        if abs(correction) < 1.0:
+        if abs(correction) < min_threshold:
             return 0.0
         sign = 1.0 if correction > 0.0 else -1.0
         scaled = deadband + abs(correction)
@@ -114,7 +120,10 @@ class FlightController:
         # 1. Vertical Velocity Command (Throttle around 1500 PWM)
         alt_error = desired_alt_norm - current_alt_norm
         thr_out = self.throttle_pid.compute(current_alt_norm, dt, enable_integral=False)
-        if abs(alt_error) <= self.alt_arrival_tol_norm:
+        if (
+            abs(alt_error) <= self.alt_arrival_tol_norm
+            and abs(self.throttle_pid.derivative) <= self.alt_settle_vel_norm
+        ):
             thr_corr = 0.0
         else:
             raw_thr_corr = float(np.clip(100.0 * thr_out, self.max_descent_correction, self.max_climb_correction))

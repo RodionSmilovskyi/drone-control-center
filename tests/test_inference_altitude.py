@@ -61,27 +61,47 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertEqual(aux1, 1800)
         self.assertEqual(aux2, 1800)
 
-        # Still within arrival tolerances (<= 3cm Z and <= 3cm X/Y) -> holds at 1500 PWM
+        # Still within arrival tolerances (<= 4cm Z at settled speed <= 9cm/s, and <= 3cm X/Y) -> holds at 1500 PWM
         obs_near = np.array([0.42, 1.5, 0.02, -0.02, 0.0, 0.0, 101.0, 0.0, 0.0], dtype=np.float64)
-        rc_near = handle_ai(obs_near, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
+        rc_near = handle_ai(obs_near, self.fc, dt=0.5, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
         self.assertEqual(rc_near[:4], [1500, 1500, 1500, 1500])
 
+    def test_arrival_guard_brakes_fast_approach_and_holds_settled_hover(self):
+        # Simulate airborne climb approaching 0.40m setpoint from 0.0m ground ref
+        self.fc.reset()
+        self.fc.ref_alt_norm = 0.0
+        self.fc.airborne = True
+        shift_z = 0.4 / MAX_ALTITUDE
+
+        for idx, alt_m in enumerate([0.30, 0.34, 0.38]):
+            obs = np.array([alt_m, 1.5, 0.0, 0.0, 0.0, 0.0, 100.0 + idx, 0.0, 0.0], dtype=np.float64)
+            rc_fast = handle_ai(obs, self.fc, dt=0.08, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
+
+        # Inside +-4cm tolerance (0.38m vs 0.40m) but climbing rapidly -> active derivative braking (< 1500 - deadband)
+        self.assertLess(rc_fast[2], 1500 - int(self.fc.inav_thr_deadband))
+
+        # Once vertical velocity settles at 0.38m, arrival guard holds steady 1500 PWM
+        obs_hold = np.array([0.38, 1.5, 0.0, 0.0, 0.0, 0.0, 103.0, 0.0, 0.0], dtype=np.float64)
+        for _ in range(30):
+            rc_settled = handle_ai(obs_hold, self.fc, dt=0.08, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertEqual(rc_settled[2], 1500)
+
     def test_handle_ai_below_and_above_setpoint_deadband_offset(self):
-        # At 0.2m, command +0.6m climb -> outside alt_hold_deadband (40) above 1500
+        # At 0.2m, command +0.6m climb -> outside alt_hold_deadband (20) above 1500
         obs = np.array([0.2, 1.5, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0], dtype=np.float64)
         self.fc.reset()
         shift_z = 0.6 / MAX_ALTITUDE
         rc_up = handle_ai(obs, self.fc, dt=0.033, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
         self.assertGreater(rc_up[2], 1500 + int(self.fc.inav_thr_deadband))
 
-        # At 1.0m, command -0.6m descent -> outside alt_hold_deadband (40) below 1500
+        # At 1.0m, command -0.6m descent -> outside alt_hold_deadband (20) below 1500
         obs_high = np.array([1.0, 1.5, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0], dtype=np.float64)
         self.fc.reset()
         rc_down = handle_ai(obs_high, self.fc, dt=0.033, desired_shift_z=-shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
         self.assertLess(rc_down[2], 1500 - int(self.fc.inav_thr_deadband))
 
     def test_climb_and_descent_velocity_bounds(self):
-        # Extreme climb command clamps to 1500 + 240 = 1740
+        # Extreme climb command clamps to 1500 + 160 = 1660
         self.fc.reset()
         self.fc.ref_alt_norm = 0.0
         high_action = np.array([2.5 / MAX_ALTITUDE, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -89,7 +109,7 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertEqual(rc[0], self.fc.hover_throttle + self.fc.max_climb_correction)
         self.assertLessEqual(rc[0], self.fc.max_throttle)
 
-        # Extreme descent command clamps to 1500 - 180 = 1320
+        # Extreme descent command clamps to 1500 - 120 = 1380
         self.fc.reset()
         self.fc.ref_alt_norm = 0.0
         low_action = np.array([0.1 / MAX_ALTITUDE, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -140,16 +160,16 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertEqual(rc_step1, [1500, 1500, 1208, 1500, 1800, 1000])
         self.assertFalse(self.fc.airborne)
 
-        # Continue ramping for 4.0s -> caps cleanly at takeoff_max_throttle (1620 PWM)
+        # Continue ramping for 4.0s -> caps cleanly at takeoff_max_throttle (1660 PWM)
         for _ in range(80):
             rc_cap = handle_ai(obs_ground, self.fc, dt=0.05, desired_shift_z=0.2)
-        self.assertEqual(rc_cap, [1500, 1500, 1620, 1500, 1800, 1000])
+        self.assertEqual(rc_cap, [1500, 1500, 1660, 1500, 1800, 1000])
 
         # Stage 2 handoff: crossing 0.08m latches airborne=True, records liftoff_throttle, sets AUX2=1800
         obs_air = np.array([0.085, 1.5, 0.0, 0.0, 0.0, 0.0, 101.0, 0.0, 0.0], dtype=np.float64)
         rc_handoff = handle_ai(obs_air, self.fc, dt=0.033, desired_shift_z=0.2)
         self.assertTrue(self.fc.airborne)
-        self.assertEqual(self.fc.liftoff_throttle, 1620.0)
+        self.assertEqual(self.fc.liftoff_throttle, 1660.0)
         self.assertEqual(rc_handoff[4], 1800)
         self.assertEqual(rc_handoff[5], 1800)
 

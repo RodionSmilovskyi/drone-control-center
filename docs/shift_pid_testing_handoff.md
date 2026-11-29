@@ -1,411 +1,204 @@
-# 3D Shift Control & 4-Axis PID — Handoff & Testing Guide
+# iNAV 9.1.0 3D Shift Control & Flight Testing Handoff Guide
 
 > [!IMPORTANT]
 > **Mandatory Rule for AI Agents:**
-> 1. Before modifying any control parameters, PID gains, axis signs, or shift logic in [`flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py), [`inference.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py), or [`dashboard.py`](file:///home/rodion/projects/drone-control-center/dashboard.py), read both [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) and this handoff document.
-> 2. **Log Every Adjustment:** Whenever you adjust PID gains (`Kp`, `Ki`, `Kd`), integral limits, tilt caps (`max_indoor_tilt_deg`), axis polarities, or shift logic during testing, you **MUST** append a new entry to the **[Agent Tuning & Adjustment Log](#6-agent-tuning--adjustment-log)** at the bottom of this file, recording what was changed, why (citing telemetry/log evidence), and the on-device test outcome.
+> 1. Before modifying any control parameters, iNAV CLI settings, MSPv2 sensor injection, or shift logic in [`flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py), [`inference.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py), [`fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py), or [`dashboard.py`](file:///home/rodion/projects/drone-control-center/dashboard.py), read both [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) and this handoff document.
+> 2. **Log Every Adjustment:** Append a new dated entry to **[Agent Setup & Tuning Log](#6-agent-setup--tuning-log-inav-910)** for every parameter, iNAV CLI, or code adjustment during testing, recording what changed, why (citing bench/telemetry log evidence), and the on-device outcome.
 > 3. Keep [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) updated whenever architectural or parameter changes are finalized.
 
 ---
 
-## 1. Feature Overview
+## 1. System Overview & Current iNAV 9.1.0 Control Architecture
 
-The autonomous flight control pipeline in `drone-inference` has been refactored from accepting an absolute `target_altitude` (in meters) to accepting **normalized 3D spatial shifts** in `[-1.0, 1.0]`, with all four RC channels (`Throttle`, `Roll`, `Pitch`, `Yaw`) governed by dedicated [`PIDController`](file:///home/rodion/projects/drone-control-center/services/drone-inference/pid_controller.py) instances:
+The **Drone Control Center** runs on a **Raspberry Pi Zero 2 W** (512 MB RAM, `DRONE_ENV=PI`) connected over USB serial (`/dev/ttyACM*`) to a **SpeedyBee F405 Mini** flight controller flashed with **iNAV 9.1.0** (`SPEEDYBEEF405MINI`, `ICM42605` IMU, analog 4-in-1 ESC on `MULTISHOT`).
 
-- **`desired_shift_z` $\in [-1.0, 1.0]$**: Desired vertical displacement as a signed fraction of `MAX_ALTITUDE` (`3.0m`), applied relative to the reference altitude latched when `ai` mode engages.
-  - Positive values command a climb (e.g., `+0.133` $\approx +0.40\text{m}$).
-  - Negative values command a descent from the latched reference altitude (e.g., `-0.100` $= -0.30\text{m}$).
-- **`desired_shift_x` $\in [-1.0, 1.0]$**: Desired X displacement as a signed fraction of `MAX_XY_SHIFT` (`1.0m`), controlled via `roll_pid`.
-- **`desired_shift_y` $\in [-1.0, 1.0]$**: Desired Y displacement as a signed fraction of `MAX_XY_SHIFT` (`1.0m`), controlled via `pitch_pid`.
-- **Yaw Control**: Managed via `yaw_pid` (with `0.0` setpoint and `0.0` measurement error $\rightarrow 1500\text{ PWM}$ neutral, since `drone_sensor_data` does not include a yaw sensor and Betaflight maintains heading hold on the FC).
+### Service Division & Data Flow
 
-### Primary Initial Test Objective
-**First Test Task:** Maintain the desired vertical shift (`desired_shift_z`, default `+0.133` / `+0.40m`, adjustable via `w`/`s` keys) while holding horizontal shift setpoints at zero (`desired_shift_x = 0.0`, `desired_shift_y = 0.0`) indoors.
+1. **`drone-sensors`** ([`sensor_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py), [`sensor.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor.py)):
+   - Polls hardware on two isolated background threads so SPI optical-flow timeouts never stall I2C altitude reads:
+     - `_poll_tof_loop` (I2C): Downward VL53L1X (`0x30`, GPIO 17 `XSHUT`) and forward VL53L1X (`0x31`, GPIO 27 `XSHUT`).
+     - `_poll_flow_loop` (SPI): PMW3901 optical flow (`CS GPIO 8`), accumulating raw pixel deltas (`raw_dx`, `raw_dy`) under a lock and resetting them atomically on each 30 Hz `read()`.
+   - Writes a **9-element `float64` (72-byte)** array to POSIX Shared Memory (`drone_sensor_data`):
+     `[altitude, front_distance, shift_x, shift_y, vel_x, vel_y, timestamp, raw_flow_dx, raw_flow_dy]`.
+
+2. **`drone-fc`** ([`fc.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc.py), [`fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py)):
+   - Streams `MSP_SET_RAW_RC` at 100 Hz from ZMQ `tcp://127.0.0.1:5556`.
+   - Injects three fire-and-forget **MSPv2** sensor frames (`send_sensors`) whenever `obs[6]` (`timestamp`) advances or at a 20 Hz keepalive cadence (sending `0, 0` flow deltas on keepalive repeats):
+     - `MSP2_SENSOR_RANGEFINDER` (`0x1F01`, `<Bi`): `quality = 255`, `distance_mm` when `altitude_m > 0.005 m` (else `quality = 0, -1`).
+     - `MSP2_SENSOR_OPTICALFLOW` (`0x1F02`, `<Bii`): `quality = 255`, rounded `raw_dx`, `raw_dy`.
+     - `MSP2_SENSOR_BARO` (`0x1F05`, `<BIfh`): `instance = 0`, monotonic `timeMs`, standard ISA pressure in Pascals computed from VL53L1X `altitude_m` via `altitude_to_pressure_pa()`, and `temp = 2500` (25.00 °C).
+
+3. **`drone-inference`** ([`inference.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py), [`flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)):
+   - Runs at 100 Hz over ZMQ `tcp://127.0.0.1:5555` / `5556` using the 6-channel iNAV AUX convention `[roll, pitch, throttle, yaw, aux1, aux2]`:
+     - **`disarmed`**: `[1500, 1500, 900, 1500, 1000, 1000]` (`AUX1=1000` Disarmed, `AUX2=1000` Nav Off) and resets `FlightController`.
+     - **`armed`**: `[1500, 1500, 900, 1500, 1800, 1000]` (`AUX1=1800` Armed + `ANGLE`, `AUX2=1000` Nav Off so `NAV ALTHOLD`/`POSHOLD` do not fight ground idle; `rc_throttle=900` satisfies `min_check` while `throttle_idle=15` spins motors smoothly at `1150 PWM`).
+     - **`ai` Stage 1 — Soft `ANGLE` Liftoff (`alt < 0.08 m`, `!airborne`)**: Latches `ref_alt_norm`, holds `AUX2=1000` and Roll/Pitch/Yaw at `1500 PWM`, and ramps throttle from `1200 PWM` at `150 PWM/s` up to `1620 PWM` (when `desired_shift_z > 0.0`; holds `[1500, 1500, 900, 1500, 1800, 1000]` if `desired_shift_z <= 0.0`). Prevents ground integrator windup inside iNAV `NAV ALTHOLD`/`SURFACE`.
+     - **`ai` Stage 2 — Airborne Velocity Handoff (`alt >= 0.08 m`)**: Latches `airborne = True`, logs empirical `liftoff_thr`, switches to `AUX2=1800` (`NAV ALTHOLD + NAV POSHOLD + SURFACE`), and delegates to [`FlightController.compute_rc_commands()`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py). Normalized 3D shifts (`desired_shift_z` over `MAX_ALTITUDE = 3.0 m`, default `+0.1333` $\approx +0.40\text{ m}$; `desired_shift_x/y` over `MAX_XY_SHIFT = 1.0 m`) are mapped into **velocity stick commands** centered around `1500 PWM` (`0 m/s` active hold).
 
 ---
 
-## 2. Implementation Details
+## 2. Current Control Parameters (Python Outer Loop & iNAV Inner Loop)
 
-### 2.1 Modified Files & Responsibilities
+### 2.1 Python Outer-Loop Mapper ([`flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py))
 
-| File | Symbol / Component | Description |
-| :--- | :--- | :--- |
-| [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py) | [`FlightController`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py#L4-L129) | Implements 4-axis PID control (`throttle_pid`, `roll_pid`, `pitch_pid`, `yaw_pid`), reference state latching on AI entry, `±5°` indoor bank angle limit, and level-liftoff guard. |
-| [`services/drone-inference/inference.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py) | [`handle_ai`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py#L41-L76), [`main`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py#L78-L259) | Normalizes `obs` from shared memory (`drone_sensor_data`), receives `shift_z`, `shift_x`, `shift_y` over ZMQ `tcp://127.0.0.1:5555`, and dispatches RC commands `[roll, pitch, throttle, yaw, 1800, 1800]`. |
-| [`dashboard.py`](file:///home/rodion/projects/drone-control-center/dashboard.py) | [`publish_mode_cmd`](file:///home/rodion/projects/drone-control-center/dashboard.py#L31-L39), [`keyboard_listener`](file:///home/rodion/projects/drone-control-center/dashboard.py#L167-L208) | Publishes `{"mode": ..., "shift_z": ..., "shift_x": 0.0, "shift_y": 0.0}` and adjusts `desired_shift_z` via `w`/`s` in steps of `0.017` (`~5cm`). |
-| [`tests/test_inference_altitude.py`](file:///home/rodion/projects/drone-control-center/tests/test_inference_altitude.py) | [`TestInferenceAltitude`](file:///home/rodion/projects/drone-control-center/tests/test_inference_altitude.py#L13-L162) | Unit test suite covering reference latching, positive/negative `shift_z`, Roll/Pitch PID directions, `±50 PWM` (`±5°`) indoor tilt cap, and ground threshold guards. |
+| Component / Axis | Attribute | Gains / Parameters | Neutral (`0 m/s`) | Deadband Offset | Arrival Tolerance | Command Bounds (PWM) |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+| **Vertical (Z)** | `throttle_pid` | `Kp=12.0, Ki=0.0, Kd=0.5, d_alpha=0.5` | `1500` | `inav_thr_deadband = 40.0` | `0.010` (`3 cm`) | `[-180, +240]` (`[1320, 1740]`, hard `[1300, 1750]`) |
+| **Roll (X)** | `roll_pid` | `Kp=1.2, Ki=0.0, Kd=0.1, d_alpha=0.5` | `1500` | `inav_rp_deadband = 25.0` | `0.030` (`3 cm`) | `±80` (`[1420, 1580]`), `1500` below `0.050 m` |
+| **Pitch (Y)** | `pitch_pid` | `Kp=1.2, Ki=0.0, Kd=0.1, d_alpha=0.5` | `1500` | `inav_rp_deadband = 25.0` | `0.030` (`3 cm`) | `±80` (`[1420, 1580]`), `1500` below `0.050 m` |
+| **Yaw** | `yaw_pid` | `Kp=0.5, Ki=0.0, Kd=0.1` | `1500` | `—` | `—` | `±50` (`[1450, 1550]`) |
+| **Stage 1 Liftoff** | Soft takeoff | `takeoff_alt_threshold_m = 0.08`, `ramp = 150 PWM/s` | `—` | `—` | `—` | `1200 -> 1620 PWM` (`AUX2=1000`) |
 
----
-
-### 2.2 Sensor Observation & State Normalization
-
-`drone-inference` reads the 7-element `float64` array `obs` from POSIX Shared Memory `drone_sensor_data`:
-- `obs[0]`: `altitude` in meters (`[0.0, 3.0]`) $\rightarrow$ `current_alt_norm = clip(obs[0] / 3.0, 0.0, 1.0)`
-- `obs[1]`: `front_distance` in meters (`[0.0, 3.0]`)
-- `obs[2]`: `shift_x` in meters (`[-1.0, 1.0]`) $\rightarrow$ `current_shift_x_norm = clip(obs[2] / 1.0, -1.0, 1.0)`
-- `obs[3]`: `shift_y` in meters (`[-1.0, 1.0]`) $\rightarrow$ `current_shift_y_norm = clip(obs[3] / 1.0, -1.0, 1.0)`
-- `obs[4]`: `vel_x` normalized (`[-1.0, 1.0]`)
-- `obs[5]`: `vel_y` normalized (`[-1.0, 1.0]`)
-- `obs[6]`: `timestamp` (epoch seconds)
+### 2.2 Current iNAV 9.1.0 CLI Settings on `SPEEDYBEEF405MINI`
 
 > [!NOTE]
-> Look at [`sensor_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py#L220-L222): `SensorReal.read()` returns `[self.altitude, self.front_dist, self.shift_y, self.shift_x, self.vel_y_norm, self.vel_x_norm]`, which [`sensor.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor.py#L77-L86) writes into `obs[0..5]`. Also note that below `0.04m` altitude, `sensor_real.py` zeroes `shift_x` and `shift_y`.
+> [`docs/inav_9.1.0_diff_all.txt`](file:///home/rodion/projects/drone-control-center/docs/inav_9.1.0_diff_all.txt) still holds the pre-Baro/pre-Surface baseline (`baro_hardware = DPS310`, `aux 0..3`). Once Gate 4 passes, re-run `diff all` and update [`docs/inav_9.1.0_diff_all.txt`](file:///home/rodion/projects/drone-control-center/docs/inav_9.1.0_diff_all.txt).
+
+- **Receiver & Sensors:** `receiver_type = MSP`, `map = AETR`, `rangefinder_hardware = MSP`, `opflow_hardware = MSP`, `baro_hardware = MSP`, `inav_reset_altitude = EACH_ARM`, `inav_w_z_baro_p = 1.5`, `inav_w_z_baro_v = 1.5`, `inav_max_surface_altitude = 200`, `inav_w_z_surface_p = 3.500`, `inav_w_z_surface_v = 6.100`, `inav_allow_dead_reckoning = OFF`, `debug_mode = ALTITUDE`.
+- **Motors & Idle:** `motor_pwm_protocol = MULTISHOT`, `motorstop_on_low = OFF`, `throttle_idle = 15`.
+- **Navigation & Vertical Loop:** `nav_mc_althold_throttle = MID_STICK`, `nav_mc_hover_thr = 1580`, `alt_hold_deadband = 40`, `pos_hold_deadband = 25`, `nav_mc_auto_climb_rate = 40`, `nav_mc_manual_climb_rate = 40`, `nav_mc_pos_z_p = 50`, `nav_mc_vel_z_p = 100`, `nav_mc_vel_z_i = 50`, `nav_mc_vel_z_d = 10`, `nav_manual_speed = 50`, `nav_auto_speed = 50`, `nav_mc_bank_angle = 15`.
+- **Modes & GPS-less Arming Bypass:**
+  - `aux 0 0 0 1700 2100` (`ARM` on `AUX1`)
+  - `aux 1 1 0 1700 2100` (`ANGLE` on `AUX1`)
+  - `aux 2 3 1 1700 2100` (`NAV ALTHOLD` on `AUX2`)
+  - `aux 3 11 1 1700 2100` (`NAV POSHOLD` on `AUX2`)
+  - `aux 4 33 1 1700 2100` (`SURFACE` on `AUX2`)
+  - `logic 0 1 -1 22 0 0 0 0 0` (`LOGIC_CONDITION_OVERRIDE_ARMING_SAFETY`)
 
 ---
 
-### 2.3 Reference State Latching (`FlightController`)
+## 3. iNAV 9.1.0 Setup Journey — What We Tried, Failures Diagnosed, and Fixes
 
-While the drone is in `disarmed` or `armed` mode, `fc.reset()` is called on every frame, keeping:
-- `self.ref_alt_norm = None`
-- `self.ref_shift_x_norm = None`
-- `self.ref_shift_y_norm = None`
-- `self.current_setpoint_norm = None`
+1. **ESC Protocol DMA Conflict (`DSHOT300` -> `MULTISHOT`):**
+   - `SPEEDYBEEF405MINI` on iNAV 9.1.0 hits a `TIM3`/`TIM4` DMA timer conflict under `DSHOT300`, causing continuous ESC beeping and preventing motor spin. Switching to `motor_pwm_protocol = MULTISHOT` resolved it cleanly.
 
-On the **first frame** when `current_mode == "ai"`, `compute_rc_commands` latches the starting coordinates:
-```python
-if self.ref_alt_norm is None:
-    self.ref_alt_norm = current_alt_norm
-if self.ref_shift_x_norm is None:
-    self.ref_shift_x_norm = current_shift_x_norm
-if self.ref_shift_y_norm is None:
-    self.ref_shift_y_norm = current_shift_y_norm
+2. **Armed Motor Idle Below ESC Threshold (`throttle_idle = 8` -> `15`):**
+   - `drone-inference` sends `rc_throttle = 900` in `armed` mode to satisfy `min_check < 1050`. iNAV's default `throttle_idle = 8` (`1080 PWM`) was below the 4-in-1 ESC's `~1130–1150 PWM` startup threshold, so iNAV reported `Motors = [1080, 1080, 1080, 1080]` while props sat stationary. Raising `throttle_idle = 15` (`1150 PWM`) with `motorstop_on_low = OFF` gave reliable 4-motor idle spin.
 
-desired_alt_norm = float(np.clip(self.ref_alt_norm + desired_shift_z, 0.0, 1.0))
-desired_x_norm = float(np.clip(self.ref_shift_x_norm + desired_shift_x, -1.0, 1.0))
-desired_y_norm = float(np.clip(self.ref_shift_y_norm + desired_shift_y, -1.0, 1.0))
-```
+3. **Missing Modes & GPS Arming Lock (`aux 0..4` + `logic 0`):**
+   - The iNAV Configurator GUI Modes tab hides `NAV POSHOLD` (`box 11`) when `gps_provider = NONE`, and iNAV 9.1.0 removed `nav_extra_arming_safety = OFF`, triggering `WAITING FOR GPS FIX` (`0x0800`).
+   - Adding `aux 0..4` (explicitly adding `SURFACE` `box 33` on `AUX2`) and `logic 0 1 -1 22 0 0 0 0 0` (`LOGIC_CONDITION_OVERRIDE_ARMING_SAFETY`) in CLI allowed arming and `NAV ALTHOLD` + `SURFACE` engagement without GPS.
 
----
+4. **`yamspy 0.3.3` MSPv2 Handling Quirks:**
+   - Sensor injection frames (`0x1F00..0x1FFF`) return `MSP_RESULT_NO_REPLY`, and `yamspy 0.3.3`'s `receive_msg()` has an MSPv2 CRC8 read bug (`local_read(2)` instead of `local_read(1)`).
+   - Fixed by calling `board.send_RAW_msg(...)` fire-and-forget for MSPv2 sensor packets (`0x1F01`, `0x1F02`, `0x1F05`) and using MSPv1 queries (`MSP_STATUS_EX`, `MSP_ALTITUDE`, `MSP_DEBUG`, `MSP_RAW_IMU`, `MSP_MOTOR`) for init and telemetry.
 
-### 2.4 4-Axis PID Configuration & Indoor Safety Limits
+5. **Floor Integrator Windup -> 2-Stage Soft Takeoff:**
+   - Engaging `NAV ALTHOLD` immediately on the ground caused `nav_mc_vel_z_i` windup and inconsistent liftoff. Adding Stage 1 (`ANGLE` throttle ramp `1200 -> 1620 PWM` with `AUX2=1000` until `alt >= 0.08 m`) before handing off to `AUX2=1800` gave clean liftoffs.
 
-All 4 controllers use derivative-on-measurement (`PIDController`) to prevent derivative kick when setpoints change:
+6. **Onboard `DPS310` Barometer Runaway (`+102 m / +10 m/s`) -> Virtual `MSP2_SENSOR_BARO` (`0x1F05`):**
+   - **Symptom:** Early `NAV ALTHOLD` flights lifted off briefly, then throttled down and dropped back to the floor (`RC[2] = 1587 -> 1434 -> 1320`).
+   - **Props-OFF Bench Diagnosis:** Running `MSP_ALTITUDE` (`109`) + `debug_mode = ALTITUDE` (`dbg = [est.pos.z, est.vel.z, baro.alt, accelNEU.z]`) while stationary on the desk showed `alt` jumping to `+2297 cm` and `+10,196 cm` (`+1001 cm/s` vario). Crucially:
+     - `dbg[3]` (`accelNEU.z`) stayed at `0` (proving `ICM42605` IMU was clean).
+     - `dbg[2]` (`baro.alt`) drifted `+86 cm` in 2 s even while disarmed (`-1001 -> -899 cm`), then exploded to `+102 m` when motors spun due to onboard `DPS310` thermal/EMI sensitivity.
+     - Tested `baro_hardware = SPL06` to rule out driver mismatch -> `BARO=UNAVAILABLE`, confirming the physical chip is `DPS310`.
+   - **Resolution:** Added virtual `MSP2_SENSOR_BARO` (`0x1F05`, `<BIfh`) driven by VL53L1X `altitude_to_pressure_pa()` in [`fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py), and set `baro_hardware = MSP`, `inav_reset_altitude = EACH_ARM`, `inav_w_z_baro_p = 1.5`, `inav_w_z_baro_v = 1.5`. Props-OFF bench check confirmed `baro.alt` tracked `0 -> 7 -> 0 cm` accurately and motors climbed smoothly under `NAV ALTHOLD + SURFACE`.
 
-| Axis / Channel | Controller Attribute | `Kp` | `Ki` | `Kd` | Integral Bounds | Baseline PWM | Correction Bounds (PWM) | Effective PWM Range | Notes |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **Throttle (Z)** | `self.throttle_pid` | `5.2` | `1.8` | `2.2` | `[-0.35, +1.20]` | `1535` | `[-150, +165]` | `[1385, 1700]` | Slew 0.35 m/s; integral active >= 0.018m |
-| **Roll (X)** | `self.roll_pid` | `0.48` | `0.08` | `0.35` | `[-0.80, +0.80]` | `1500` | `[-50, +50]` (`±5°`) | `[1450, 1550]` | `d_alpha=0.35`, slew `350 PWM/s`; locked to `1500` < `0.050m` |
-| **Pitch (Y)** | `self.pitch_pid` | `0.48` | `0.08` | `0.35` | `[-0.80, +0.80]` | `1500` | `[-50, +50]` (`±5°`) | `[1450, 1550]` | `d_alpha=0.35`, slew `350 PWM/s`; locked to `1500` < `0.050m` |
-| **Yaw** | `self.yaw_pid` | `0.5` | `0.0` | `0.1` | `[-0.20, +0.20]` | `1500` | `[-50, +50]` | `[1450, 1550]` | Setpoint & state = `0.0` $\rightarrow 1500$ |
-
-#### Degree-to-PWM Mapping on SpeedyBee F405 Mini
-- Full RC stick deflection (`±500 PWM` around `1500`, i.e., `[1000, 2000]`) maps to the flight controller's maximum angle limit (`self.fc_max_angle_deg = 50.0°`), meaning **`10 PWM ≈ 1°` of tilt**.
-- `self.max_indoor_tilt_deg = 5.0°` limits `self.max_rp_correction` to:
-  $$\text{max\_rp\_correction} = \frac{5.0^\circ}{50.0^\circ} \times 500\text{ PWM} = 50.0\text{ PWM}$$
-- With `Kp = 0.5`, a `0.20m` (`20cm`) horizontal drift produces `error = -0.20`, `100 * Kp * error = -10 PWM` ($\approx 1^\circ$ corrective bank angle).
+7. **First Props-ON Tethered Flight ([`logs/inference.log`](file:///home/rodion/projects/drone-control-center/logs/inference.log), `2026-11-29 18:41:41`):**
+   - **Breakthrough:** Clean Stage 1 liftoff at **`liftoff_thr = 1614 PWM`** (`alt = 0.082 m`), climbed to `0.324 m`, and stayed airborne for **6.7 seconds** (eliminating the floor drop completely).
+   - **Two Remaining Gate 4 Issues Identified:**
+     1. **Growing `~2.45 s` Vertical Oscillation (`0.324 m -> 0.139 m -> 0.508 m -> 0.080 m -> 0.672 m`):** Driven by (a) aggressive outer gains (`Kp=12.0, Kd=0.5`) with `_apply_deadband_offset(..., 40.0)` creating huge step kicks (`+43` to `-66 PWM` across setpoint), (b) unconditional `thr_corr = 0.0` (`1500 PWM`) inside `±3 cm` (`alt_arrival_tol_norm = 0.010`) shutting off `Kd` braking during high-speed crossings, and (c) iNAV inner `nav_mc_vel_z_i = 50` lag plus `nav_mc_hover_thr = 1580` (`34 PWM` below empirical `1614 PWM` liftoff).
+     2. **`NAV POSHOLD` Not Active Yet:** `inav_allow_dead_reckoning = OFF` / GPS-less opflow lock was not active in iNAV boxes, leaving Roll/Pitch in `ANGLE` mode while Python commanded `±25..58 PWM` steps. Meanwhile, raw PMW3901 flow deltas (`obs[7..8]`) were responsive and clean throughout flight.
 
 ---
 
-## 3. Step-by-Step Testing Guide (Raspberry Pi Zero 2 W)
+## 4. Step-by-Step iNAV Testing Procedure (Raspberry Pi Zero 2 W)
 
 ### Phase 1: Automated Unit Tests
-Run the unit test suite on the Raspberry Pi before starting hardware tests:
+Run the full unit test suite (currently 14 tests across baro MSP, altitude/shift inference, shared memory, and dashboard sensors):
 ```bash
-python3 -m unittest tests/test_inference_altitude.py tests/test_shared_memory_manager.py -v
+python3 -m unittest discover -s tests -v
 ```
-Verify that all 9 tests in `TestInferenceAltitude` and all 3 tests in `TestSharedMemoryManager` pass (`OK`).
+Confirm all tests report `OK`.
 
----
-
-### Phase 2: Props-Off / Handheld Sensor & PID Polarity Check (Critical Before First Indoor Launch)
-Before spinning propellers indoors, verify that optical flow integration (`shift_x`, `shift_y`) and Roll/Pitch PID corrections oppose drift in the correct physical direction:
-
-1. Ensure services are running:
+### Phase 2: Props-OFF Bench Verification (PROPS OFF!)
+1. **Sensor Bridge & Flow Orientation Check:**
    ```bash
-   sudo systemctl restart drone-sensors drone-inference
+   sudo systemctl stop drone-fc drone-inference drone-sensors
+   python3 scripts/inav_sensor_check.py
    ```
-2. Launch `dashboard.py` (with `drone-fc` stopped or battery disconnected so motors do not spin):
-   ```bash
-   python3 dashboard.py
-   ```
-3. Lift the drone by hand to **~0.20m–0.30m** above a textured surface (remember optical flow is gated off below `0.04m`).
-4. Press `x` to enter **AI** mode while holding the drone level:
-   - Observe **Live Sensor Data** (`Shift X`, `Shift Y`) and **RC Commands** (`Roll`, `Pitch`, `Throttle`, `Yaw`).
-   - Move the drone physically **Forward**:
-     - Check which sensor value (`Shift X` or `Shift Y`) changes and its sign.
-     - Verify that `Pitch` RC command moves in the direction that tilts the nose **Backward** to oppose the forward drift (in Betaflight AETR, `Pitch < 1500` pitches nose back, `Pitch > 1500` pitches nose forward).
-   - Move the drone physically **Right**:
-     - Verify that `Roll` RC command moves in the direction that rolls the drone **Left** to oppose the rightward drift (in Betaflight AETR, `Roll < 1500` rolls left, `Roll > 1500` rolls right).
-   - **If either axis pushes in the same direction as the drift (positive feedback) or if X/Y are swapped**, invert the sign or swap the axis mapping in [`flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py) / [`inference.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py) BEFORE attempting a live tethered/free flight!
+   - Confirm `RF_Bit=OK`, `OF_Bit=OK`, and `Sonar=XXcm` tracks the VL53L1X reading.
+   - With `set debug_mode = FLOW` in iNAV CLI, tilt the drone gently in place to verify `Dbg[0]` vs `Dbg[2]` (Roll) and `Dbg[1]` vs `Dbg[3]` (Pitch) match sign and magnitude (`align_opflow`).
+2. **Altitude & Virtual Baro Stability Check (`debug_mode = ALTITUDE`):**
+   - Arm with `RC = [1500, 1500, 900, 1500, 1800, 1000]` -> `STAGE1` -> `HOLD` (props OFF!) and verify `dbg[2]` (`baro.alt`) and `alt` remain stable near physical height (`0..10 cm`) with zero runaway.
 
----
+### Phase 3: Props-ON Tethered Indoor Hover Test
+> [!CAUTION]
+> Verify physical tether attachment, clear the area, and keep a finger on `d` (DISARM) before entering `a` or `x`.
 
-### Phase 3: Live Indoor Test — Maintain Vertical Shift (`shift_z`) with `shift_x = 0, shift_y = 0`
-
-1. Place the drone on level ground in an open indoor area.
-2. Restart all three services cleanly:
+1. Restart all three background services cleanly:
    ```bash
    sudo systemctl restart drone-sensors drone-inference drone-fc
    ```
-3. Start the dashboard (this automatically truncates `logs/*.log` for a clean telemetry capture):
+2. Launch the dashboard (automatically truncates `logs/*.log` for a clean capture):
    ```bash
    python3 dashboard.py
    ```
-4. Verify all three statuses (`Sensors`, `Inference`, `FC`) show **`Ok`** in green, and `System Status` shows:
-   - `DISARMED`
-   - `Shift Z: +0.133 (+0.40m)`
-   - `Shift X/Y: +0.00, +0.00`
-5. Execute test sequence:
-   - Press `a` $\rightarrow$ switches to `ARMED` (motors spin at idle `900` / Betaflight `motor_idle`).
-   - Press `x` $\rightarrow$ switches to `AI`. The drone will latch ground reference altitude (`~0.013m`) and smoothly ramp its altitude setpoint at `0.35 m/s` toward `+0.40m` while holding `shift_x = 0.0` and `shift_y = 0.0`.
-   - Use `w` (`+0.017` / `+5cm`) and `s` (`-0.017` / `-5cm`) to test small positive and negative vertical shift adjustments.
-   - Press `d` to immediately disarm, or `q` to exit.
-6. After landing and disarming, inspect the telemetry log:
+3. Confirm `Sensors`, `Inference`, and `FC` statuses all show **`Ok`** in green, and `System Status` shows `DISARMED`, `Shift Z: +0.133 (+0.40m)`, `Shift X/Y: +0.00, +0.00`.
+4. Run the sequence:
+   - Press `a` -> `ARMED` (4 motors spin evenly at `1150 PWM` idle).
+   - Press `x` -> `AI` (Stage 1 smooth liftoff ramp -> Stage 2 `NAV ALTHOLD + SURFACE` handoff at `0.08 m` targeting `+0.40 m`).
+   - Optionally press `w` (`+5 cm`) / `s` (`-5 cm`) once hover stabilizes.
+   - Press `d` immediately to disarm (or `q` to quit).
+5. Inspect the captured flight telemetry:
    ```bash
-   tail -n 100 logs/inference.log
+   tail -n 150 logs/inference.log
    ```
 
----
-
-## 4. Diagnostic & Tuning Guide for Follow-up Agent Sessions
-
-When analyzing `logs/inference.log` (format: `OBS: [alt, front, sx, sy, vx, vy, ts] | RC: [roll, pitch, throttle, yaw, aux1, aux2]`):
-
-1. **Vertical Shift (`throttle_pid`) Tracking:**
-   - Check if `obs[0]` (`alt`) converges to `ref_alt + desired_shift_z * 3.0`.
-   - If descending via `s` key (reducing `desired_shift_z` or using negative `desired_shift_z` from mid-air) is too slow or overshoots, inspect `max_climb_rate_norm` (`0.35 / 3.0`) and `max_descent_correction` (`-75.0`).
-2. **Horizontal Drift (`roll_pid`, `pitch_pid`) Behavior:**
-   - **Oscillation / Over-correction:** Reduce `Kp` (e.g. `0.5 -> 0.3`) or increase `Kd` (`0.3 -> 0.45`), or reduce `max_indoor_tilt_deg` (`5.0 -> 3.0`).
-   - **Too weak to arrest drift:** Increase `Kp` (`0.5 -> 0.8`) or `max_indoor_tilt_deg` (`5.0 -> 7.0`) incrementally (never exceed `8.0°` indoors).
-   - **Optical flow pitch/roll coupling:** Tilting the drone causes apparent pixel motion on the uncompensated PMW3901 sensor. Keep `Kd` moderate and `max_indoor_tilt_deg` small (`<= 5.0°`) to avoid optical-flow-to-tilt oscillation loops.
+### Phase 4: Gate 4 Diagnostics & Tuning Checklist
+When reading [`logs/inference.log`](file:///home/rodion/projects/drone-control-center/logs/inference.log) (`OBS: [alt, front, sx, sy, vx, vy, ts, raw_dx, raw_dy] | RC: [roll, pitch, throttle, yaw, aux1, aux2]`):
+1. **Liftoff & Handoff:** Record `Soft takeoff complete at alt=... liftoff_thr=... PWM`. Set `nav_mc_hover_thr` slightly below or near `liftoff_thr` (noting battery sag) so `AUX2=1800` handoff doesn't sag.
+2. **Vertical Settling (`obs[0]` & `RC[2]`):** Check whether `RC[2]` converges smoothly to `1500 PWM` around `desired_alt` (`ref_alt + desired_shift_z * 3.0`) instead of hunting across `alt_hold_deadband`.
+3. **Optical Flow & `NAV POSHOLD`:** Check `obs[7..8]` (`raw_dx`, `raw_dy`) for live pixel counts while airborne, and confirm `NAV POSHOLD` mode box status via `MSP_STATUS_EX` / `MSP_BOXNAMES` before relying on hands-off X/Y hold.
 
 ---
 
 ## 5. Verification Gate Reminder (`GEMINI.md`)
 
-- Never assume a code or gain change works without on-device telemetry from the physical Raspberry Pi Zero 2 W.
-- After making any adjustment, halt execution and ask the user to run the test on the device and provide `logs/inference.log` output.
+- Never assume a code, gain, or iNAV CLI change works without on-device telemetry from the physical Raspberry Pi Zero 2 W and SpeedyBee F405 Mini.
+- After every change, stop execution and ask the user to run the test on the device and paste the terminal output or `logs/inference.log`.
+- Once Gate 4 (stable tethered hover + `NAV POSHOLD`) passes, run `diff all` in iNAV CLI and update [`docs/inav_9.1.0_diff_all.txt`](file:///home/rodion/projects/drone-control-center/docs/inav_9.1.0_diff_all.txt) alongside [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) and [`docs/inav_migration_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/inav_migration_handoff.md).
 
 ---
 
-## 6. Agent Tuning & Adjustment Log
+## 6. Agent Setup & Tuning Log (iNAV 9.1.0)
 
-> **Instructions for Agents:** Append a new dated subsection below for every change made during testing. Include:
+> **Instructions for Agents:** Append a new dated subsection below for every change made during iNAV setup and Gate 4/5 testing. Include:
 > - **Date / Session**
 > - **Files & Parameters Modified**
-> - **Reason / Telemetry Observation**
+> - **Reason / Bench or Telemetry Observation**
 > - **Validation Status / Result**
 
-### Entry 1 — Initial Implementation (2026-10-25)
-- **Files Modified:**
-  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)
-  - [`services/drone-inference/inference.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py)
-  - [`dashboard.py`](file:///home/rodion/projects/drone-control-center/dashboard.py)
-  - [`tests/test_inference_altitude.py`](file:///home/rodion/projects/drone-control-center/tests/test_inference_altitude.py)
-  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md)
-- **Changes Made:**
-  - Refactored `handle_ai` to accept `desired_shift_z`, `desired_shift_x`, `desired_shift_y` in `[-1.0, 1.0]`.
-  - Added `roll_pid` (`Kp=0.5, Ki=0.05, Kd=0.3, integral_limit=±0.2`), `pitch_pid` (`Kp=0.5, Ki=0.05, Kd=0.3, integral_limit=±0.2`), and `yaw_pid` (`Kp=0.5, Ki=0.0, Kd=0.1, integral_limit=±0.2`) alongside `throttle_pid` (`Kp=5.2, Ki=1.0, Kd=3.3`).
-  - Added reference state latching (`ref_alt_norm`, `ref_shift_x_norm`, `ref_shift_y_norm`) on first AI frame after `reset()`.
-  - Parameterized Roll/Pitch authority in degrees (`fc_max_angle_deg = 50.0`, `max_indoor_tilt_deg = 5.0` $\rightarrow \pm 50\text{ PWM}$ `[1450, 1550]`) with a level-liftoff guard below `0.020m`.
-- **Validation Status:** Local unit tests (`tests/test_inference_altitude.py`) passed (`9/9 OK`). Pending physical Raspberry Pi Zero 2 W Phase 2 (polarity check) and Phase 3 (indoor vertical shift hover test).
+### Entry 1 — iNAV 9.1.0 Initial Bring-Up, MSPv2 Bridge & 2-Stage Soft Takeoff (2026-11-29)
+- **Files / Config Modified:**
+  - iNAV 9.1.0 CLI (`SPEEDYBEEF405MINI`, baseline snapshot in [`docs/inav_9.1.0_diff_all.txt`](file:///home/rodion/projects/drone-control-center/docs/inav_9.1.0_diff_all.txt))
+  - [`services/drone-sensors/sensor_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py), [`services/drone-sensors/sensor.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor.py)
+  - [`services/drone-fc/fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py), [`services/drone-fc/fc.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc.py)
+  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py), [`services/drone-inference/inference.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py)
+- **Setup Decisions & Fixes:**
+  - Switched ESC protocol from `DSHOT300` to `MULTISHOT` (`TIM3`/`TIM4` DMA conflict) and raised `throttle_idle = 15` (`1150 PWM`) so `armed` mode (`rc_throttle = 900`) passes `min_check` while spinning all 4 motors reliably.
+  - Configured `aux 0..4` (`ARM`, `ANGLE`, `NAV ALTHOLD`, `NAV POSHOLD`, `SURFACE` `BOX 33`) and `logic 0 1 -1 22 0 0 0 0 0` (`OVERRIDE_ARMING_SAFETY`) in CLI to arm GPS-less indoors.
+  - Expanded SHM `drone_sensor_data` from `7` to `9` floats (`raw_dx`, `raw_dy`), added fire-and-forget `0x1F01`/`0x1F02` forwarding in `fc_real.py`, and implemented 2-stage soft takeoff (`ANGLE` ramp `< 0.08 m` with `AUX2=1000`, then `NAV ALTHOLD + SURFACE` handoff at `AUX2=1800`) with velocity mapping centered at `1500 PWM`.
+- **Validation Status:** Props-OFF MSPv2 sensor check (`RF_Bit=OK`, `OF_Bit=OK`) and 4-motor idle spin verified; props-ON flights initially dropped back to the floor after liftoff, triggering Entry 2's altitude investigation.
 
-### Entry 2 — Telemetry Flight Log Analysis & Fine Tuning (2026-10-25)
-- **Files Modified:**
-  - [`services/drone-sensors/sensor_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py)
-  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)
-  - [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
+### Entry 2 — Root-Causing `DPS310` Barometer Runaway & Virtual `MSP2_SENSOR_BARO` (`0x1F05`) (2026-11-29)
+- **Files / Config Modified:**
+  - [`services/drone-fc/fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py) (`MSP2_SENSOR_BARO = 0x1F05`, `altitude_to_pressure_pa()`)
+  - [`tests/test_fc_baro_msp.py`](file:///home/rodion/projects/drone-control-center/tests/test_fc_baro_msp.py)
   - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md)
-- **Telemetry Observations (`logs/inference.log`, flight lines 370–476):**
-  1. **Pitch (Y) Axis Positive Feedback:** As the drone took off, the forward ToF distance decreased from `0.324m` down to `0.092m` (drone physically moved forward), while `obs[3]` became negative (`-0.208m`). Because `pitch_pid` computed positive error from negative Y, it commanded `Pitch > 1500` (up to `1518 PWM`), pitching the nose down/forward and reinforcing the forward movement (positive feedback) until manual disarm.
-  2. **Roll (X) Axis Negative Feedback:** Lateral drift reached `+0.059m` (+5.9cm), and `roll_pid` commanded `Roll = 1495 PWM` (< 1500, rolling left), successfully arresting the drift and returning X displacement to `-0.005m` (-5mm) with zero oscillation.
-  3. **Vertical Hover Equilibrium:** Drone achieved clean liftoff at `1579 PWM` and hovered steadily between `0.298m` and `0.316m` with throttle at `~1585 PWM`. However, with baseline `hover_throttle = 1550` and `Ki = 1.0`, integrating the steady-state difference from `0.30m` to the `0.41m` setpoint was too sluggish during the short 3.5s flight window.
-- **Adjustments Made:**
-  - **Inverted Pitch Axis Polarity in `sensor_real.py`:** Mapped longitudinal displacement to `-self.shift_x` and velocity to `-self.vel_x_norm` in `SensorReal.read()` so that physical forward motion registers as positive Y displacement. Now, forward drift (`+Y`) generates negative PID error, producing `Pitch < 1500` (nose backward) to arrest forward drift.
-  - **Elevated Hover Baseline & Integral Gain:** Adjusted `hover_throttle` from `1550` to `1565` (closer to empirical `1585 PWM` hover equilibrium) and increased `Ki` from `1.0` to `1.5` so altitude converges briskly to the target vertical shift without steady-state droop.
-- **Validation Status:** Unit tests passed (`12/12 OK`). Ready for Raspberry Pi verification.
+  - iNAV CLI: `set baro_hardware = MSP`, `set inav_reset_altitude = EACH_ARM`, `set inav_w_z_baro_p = 1.5`, `set inav_w_z_baro_v = 1.5`, `set debug_mode = ALTITUDE`
+- **Bench Observations:**
+  - With `debug_mode = ALTITUDE` (`dbg = [est.pos.z, est.vel.z, baro.alt, accelNEU.z]`), stationary `DPS310` drifted `+86 cm` in 2 s disarmed and jumped to `+10,196 cm` (`+102 m` / `+1001 cm/s` vario) when armed, while `accelNEU.z` stayed clean at `0`. `baro_hardware = SPL06` returned `BARO=UNAVAILABLE`.
+  - Replaced the physical barometer with virtual `MSP2_SENSOR_BARO` (`0x1F05`, `<BIfh`) driven by VL53L1X `altitude_m`.
+- **Validation Status:**
+  - All 14 WSL unit tests passed (`OK` in 1.059 s).
+  - Props-OFF bench test verified `baro.alt` (`dbg[2]`) stayed accurate (`0 -> 7 -> 0 cm`) with zero runaway, and `NAV ALTHOLD + SURFACE` climbed motor output smoothly (`avg: 1666 -> 1913 PWM`).
 
-### Entry 3 — 10-Second AI Hover Flight Analysis & Fine-Tuning (2026-10-25)
-- **Files Modified:**
-  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)
-  - [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
-  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md)
-- **Telemetry Observations (`logs/inference.log`, flight lines 176–459):**
-  1. **Pitch Polarity Inversion Confirmed Fixed:** When the drone drifted forward at $t=2.5\text{s}$ (`Sy = +0.192m`), `pitch_pid` commanded `Pitch = 1486 PWM` (< 1500, nose backward), successfully arresting forward translation. The drone reversed away from the wall, damped the backward swing, and from $t=6.0\text{s}$ to $t=9.5\text{s}$ held steady near origin (`Sy = -0.04m` to `+0.04m`, active Pitch commands within `1496–1504 PWM`).
-  2. **Roll Control Stable:** Roll stayed tightly bounded (`Sx` between `-0.064m` and `+0.12m`), with corrective `Roll` commands smoothly returning the airframe to origin.
-  3. **Hover Throttle Gap to Empirical Equilibrium:** As the flight progressed from $t=5.0\text{s}$ to $t=9.5\text{s}$, the actual throttle required to maintain hover on the physical airframe was observed at `1635–1652 PWM`. With `hover_throttle = 1565`, the integral term had to climb from `0.0` to `+0.448` (`+67.1 PWM`) to support hover, keeping altitude around `0.28m–0.32m` (below the `0.41m` setpoint) while the integral accumulated.
-- **Adjustments Made:**
-  - **Raised Baseline Hover Throttle:** Adjusted `hover_throttle` from `1565` to `1600 PWM` to bridge the gap to empirical equilibrium (`1635–1650 PWM`). Now integral only needs to trim $\pm 35\text{ PWM}$, enabling the drone to reach the `0.40m` setpoint briskly without steady-state offset.
-  - **Increased Roll and Pitch Damping (`Kd`):** Increased `Kd` from `0.3` to `0.4` on both `roll_pid` and `pitch_pid` to damp horizontal translation velocity more aggressively and reduce the initial position overshoot swing from $\pm 20\text{cm}$ down to $< 10\text{cm}$.
-- **Validation Status:** Local unit tests passed (`12/12 OK`). Ready for on-device flight validation.
-
-### Entry 4 — Reverting Hover Throttle Baseline & Ground Shift Isolation (2026-10-25)
-- **Files Modified:**
-  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)
-  - [`services/drone-sensors/sensor_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py)
-  - [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
-  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md)
-- **Telemetry Observations (`logs/inference.log`, flight lines 246–552):**
-  1. **Ground Throttle Build-up & Liftoff Pop:** With `hover_throttle = 1600 PWM`, while sitting on the ground awaiting liftoff, setpoint slewing drove P-term to `+69 PWM`, causing ground throttle to reach `1669 PWM`. When the drone finally unweighted at $t=6.1\text{s}$, it popped up abruptly to `0.525m`. Per user instruction, baseline hover throttle must not be elevated above `1550 PWM`.
-  2. **Pre-Takeoff Stale Shift Latching:** Before entering AI mode, stale shift (`Sy = -0.806m`) was present in shared memory. On frame 0, `FlightController` latched `ref_shift_y_norm = -0.806`. When optical flow zeroed on the ground, error became `-0.806`, pinning `pitch_pid` to the `1450 PWM` backward tilt limit.
-- **Adjustments Made:**
-  - **Reverted Hover Throttle Baseline:** Set `hover_throttle` strictly back to `1550 PWM` (effective range `[1475, 1680]`), preserving smooth ground unweighting without catapulting.
-  - **Ground Shift Isolation in `FlightController`:** Whenever `not is_airborne` (on ground below `0.020m`), `ref_shift_x_norm` and `ref_shift_y_norm` are held strictly at `0.0`, preventing any pre-takeoff stale coordinates from corrupting reference setpoints.
-  - **Unconditional Ground Reset in `SensorReal`:** In `SensorReal._poll_loop`, whenever `new_alt < 0.04m`, `shift_x`, `shift_y`, and velocity states are unconditionally reset to `0.0` within the lock.
-- **Validation Status:** Local unit tests passed (`12/12 OK`). Ready for Raspberry Pi verification.
-
-### Entry 5 — Fresh Battery Cage Overshoot Analysis & Throttle Authority Fix (2026-10-25)
-- **Files Modified:**
-  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)
-  - [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
-  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md)
-- **Telemetry Observations (`logs/inference.log`, flight lines 212–580):**
-  1. **Trapped at Ceiling by Insufficient Descent Authority:** On a fresh 4S LiPo (16.8V), the drone shot up and hit the cage lid at `0.677m`. The PID commanded maximum negative correction, but `max_descent_correction = -75.0` pinned throttle to `1475 PWM` (`1550 - 75`). On a fresh pack, 1475 PWM produces $> 1.0\text{ TWR}$, making it physically impossible for the drone to descend; it stayed glued to the cage lid until manual disarm.
-  2. **Violent D-Term Spike on Descent:** When the quad dipped toward 0.10m, derivative action (`Kd = 3.3`) produced a $+150\text{ PWM}$ spike, kicking throttle to `1659 PWM` and re-launching it into the ceiling.
-  3. **Ground Runaway Setpoint:** Before liftoff, the setpoint slewed to `0.409m` while the quad sat on the ground, driving P-term to $+69\text{ PWM}$ (`1619 PWM` on the ground).
-- **Adjustments Made:**
-  - **Lowered Hover Baseline:** Reduced `hover_throttle` from `1550` to `1480 PWM` (matching fresh pack equilibrium ~1460–1480 PWM). Integral trim (`+120 PWM` headroom) effortlessly lifts throttle for sagged packs.
-  - **Expanded Descent Authority:** Increased `max_descent_correction` from `-75.0` to `-135.0` (floor: `1480 - 135 = 1345 PWM`, safely above `min_throttle = 1341 PWM`), giving the PID full authority to cut power and descend immediately if it ever exceeds the target altitude.
-  - **Softened D-Term Kick:** Reduced `Kd` from `3.3` to `2.0` on `throttle_pid`, preventing violent $+150\text{ PWM}$ spikes on rapid descents.
-  - **Tuned Proportional & Integral Gains:** Set `Kp = 4.5` and `Ki = 1.2` on `throttle_pid`.
-  - **Added Ground Error Leash:** While on the ground (`not is_airborne`), `current_setpoint_norm` is capped to at most `8cm` ($0.0267$ norm) above `current_alt_norm`. Ground P-term is strictly capped to $\le +12\text{ PWM}$ (`ground throttle` $\le 1492\text{ PWM}$), completely eliminating ground catapulting.
-- **Validation Status:** Local unit tests passed (`12/12 OK`). Ready for Raspberry Pi verification.
-
-### Entry 6 — Liftoff Thrust Calibration & Ground Stall Resolution (2026-10-25)
-- **Files Modified:**
-  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)
-  - [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
-  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md)
-- **Telemetry Observations (`logs/inference.log`, flight lines 106–230):**
-  1. **Ground Stall at 1492 PWM:** With `hover_throttle = 1480 PWM` and the 8cm ground leash, throttle on the ground was capped at `1492 PWM`. Because empirical liftoff thrust on this quad requires `~1570 PWM`, the quad was 80 PWM below unweighting thrust and sat on the ground without lifting off.
-- **Adjustments Made:**
-  - **Calibrated Baseline to 1535 PWM:** Raised `hover_throttle` to `1535 PWM`. As the setpoint slews upward at $0.35\text{ m/s}$, throttle smoothly ramps from `1535 PWM` to the exact `~1570 PWM` liftoff threshold in just $0.6\text{s}$, producing a timely, gentle liftoff without catapulting.
-  - **Removed Ground Leash:** Removed the artificial 8cm ground leash so the standard slew rate guides the liftoff ramp naturally.
-  - **Preserved Expanded Descent Authority & Soft D-Term:** Kept `max_descent_correction = -150.0 PWM` (floor: `1385 PWM`) so that when the quad reaches or exceeds target altitude ($0.40\text{m}$), it can actively cut throttle to descend cleanly away from the cage ceiling, and kept $K_d = 2.2$ to avoid descent kicks.
-- **Validation Status:** Local unit tests passed (`12/12 OK`). Ready for Raspberry Pi verification.
-
-### Entry 7 — Non-Blocking PMW3901 Optical Flow Polling to Eliminate Altitude Blackouts (2026-10-25)
-- **Files Modified:**
-  - [`services/drone-sensors/sensor_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py)
-  - [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
-  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md)
-- **Telemetry Observations (`logs/inference.log`, flight lines 115–347):**
-  1. **Smooth Liftoff at 0.60s (`1535 -> 1567 PWM`):** The new `1535 PWM` baseline and $0.35\text{ m/s}$ ramp achieved a gentle, timely liftoff at $t=0.60\text{s}$ (`alt = 0.072m`), climbing smoothly to `0.164m` at $t=1.85\text{s}$.
-  2. **Root Cause of Overshoot & Odd Freeze/Jump Behavior — Blocking `flow.get_motion()`:**
-     - In [`sensor_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py), `self.flow.get_motion()` was called with no `timeout` argument, defaulting to `pmw3901`'s `timeout=5.0` seconds. Whenever the drone hovered still horizontally or optical flow temporarily saw zero motion (`MOT` bit `0`), `get_motion()` blocked the entire `_poll_loop` thread—including downward VL53L1X ToF altitude polling—for seconds at a time:
-       - **Lines 171–200 (`19:56:25.034` to `19:56:26.043`):** All 6 sensor readings froze identically at `alt = 0.1639m` for **1.01 seconds** (30 frames). While flying blind during this 1-second sensor blackout, `throttle_pid` kept integrating the stale `0.164m` reading and ramped throttle to `1596 PWM`, driving the drone right past the `0.415m` setpoint into the cage ceiling (`0.665m` when the sensor finally unblocked at line 201).
-       - **Lines 215–233 (`19:56:26.514` to `19:56:27.153`):** Sensor loop froze again for **0.64 seconds** at `alt = 0.564m`; when it unblocked at line 240, the sudden step change (`0.564m -> 0.298m -> 0.208m`) created an artificial derivative kick to `1646 PWM`.
-       - **Lines 246–346 (`19:56:27.557` to `19:56:30.888`):** Sensor loop froze for **3.37 seconds** (101 frames) at `alt = 0.1720m` until manual disarm.
-- **Adjustments Made:**
-  - **Non-Blocking Optical Flow Read (`timeout=0.001`):** Passed `timeout=0.001` (1ms) to `self.flow.get_motion(timeout=0.001)` in [`SensorReal._poll_loop`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py#L170-L176). When no motion bit is set within 1ms (`RuntimeError`), `motion` is treated as `(0, 0)` so optical flow and velocity low-pass filters decay smoothly at 100Hz without ever blocking the loop.
-  - **Immediate ToF State Commit:** Committed `self.altitude = new_alt` and `self.front_dist = new_front` under `self.lock` immediately after reading the VL53L1X sensors so ToF updates are never delayed by SPI reads.
-- **Validation Status:** Local unit tests passed (`12/12 OK`). Ready for Raspberry Pi verification.
-
-### Entry 8 — Dedicated I2C/SPI Polling Threads & Horizontal PID Authority Tuning (2026-10-25)
-- **Files Modified:**
-  - [`services/drone-sensors/sensor_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py)
-  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)
-  - [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
-  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md)
-- **Telemetry Observations (`logs/inference.log`, flight lines 83–506):**
-  1. **Vertical Overshoot Eliminated:** Altitude control was rock-solid (`alt` climbed smoothly to `0.301m`, held `0.300m–0.303m` with zero blackouts, and smoothly tracked four `s`-key step-downs from `+0.40m` down to `+0.09m`).
-  2. **Why Horizontal Shift Correction Was Missing (`Roll = 1500, Pitch = 1498–1499`):**
-     - **Premature 1ms Burst Timeout & Filter Decay:** With `get_motion(timeout=0.001)` and `except RuntimeError: motion = (0, 0)`, two problems occurred: (a) above `0.155m` altitude (lines 278–510), PMW3901 shutter exposure time increases so a burst frame takes `5–25ms` to set `dr & 0x80`; aborting after `1ms` caused `get_motion(timeout=0.001)` to time out on 100% of frames above `0.155m` (`sx` and `sy` stayed frozen at `-0.0017m` and `+0.0124m` for 7.6s until `alt` dropped back below `0.153m` at line 511); and (b) feeding synthetic `(0, 0)` on every timeout decayed `filtered_dx`/`filtered_dy` below `FLOW_DEADBAND = 0.05` before pixel motion could integrate (`sy` only integrated `1.2cm` while `front_dist` moved `17.4cm` at lines 188–276).
-     - **Low Horizontal PID Gains (`Kp = 0.5`):** Even for a `10cm` horizontal drift inside the cage, `Kp = 0.5` only produced `5 PWM` (`0.5°` tilt), which is too weak to visibly arrest drift in a confined cage.
-- **Adjustments Made:**
-  - **Split I2C (ToF) and SPI (Optical Flow) Into Dedicated Threads in `SensorReal`:** Created `_poll_tof_loop` (exclusively polling `sensor_down` and `sensor_front` on I2C at 100Hz so altitude never stalls) and `_poll_flow_loop` (exclusively polling `flow.get_motion(timeout=0.05)` on SPI and only updating `filtered_dx`/`filtered_dy` on valid motion frames, restoring full optical flow sensitivity at all altitudes).
-  - **Increased Roll & Pitch PID Gains:** Raised `roll_pid` and `pitch_pid` from `Kp=0.5, Ki=0.05, Kd=0.4` to `Kp=1.2, Ki=0.15, Kd=0.45` (within the `±5°` / `±50 PWM` indoor safety clamp) so a `10cm` drift commands `12 PWM` (`1.2°` tilt) plus integral trim.
-- **Validation Status:** Local unit tests passed (`12/12 OK`). Ready for Raspberry Pi verification.
-
-### Entry 9 — Eliminating Circular/Toilet-Bowl Oscillation, Ground Windup, and Low-Altitude Stall (2026-10-27)
-- **Files Modified:**
-  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)
-  - [`services/drone-sensors/sensor_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py)
-  - [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
-  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md)
-- **Telemetry Observations (`logs/inference.log`, flight lines 120–298):**
-  1. **Divergent Circular / Toilet-Bowl Oscillation in Roll & Pitch:**
-     - With Entry 8's aggressive horizontal gains (`Kp = 1.2, Ki = 0.15, Kd = 0.45`), initial liftoff drift (`sx = +0.076m, sy = +0.089m`) triggered strong corrective tilts (`Roll = 1488`, `Pitch = 1486`) and integral accumulation. Because $K_d / K_p$ was only $0.375$ and `Ki = 0.15` wound up during the approach, the quad accelerated right through `(0, 0)` without braking (`Roll = 1505` at `sx = 0.0m, vx = -0.031`), overshooting to `sx = -0.217m` (`Roll = 1534`) and `sy = -0.282m` (`Pitch = 1550` hard 5° rail), and then whipping back to `sx = +0.201m` (`Roll = 1457, Pitch = 1473`). Because X and Y were ~90° out of phase, the drone spiraled in widening circles.
-  2. **Optical Flow Phase Lag & Uncleared Filter State (`sensor_real.py`):**
-     - `ALPHA_FLOW = 0.2` applied heavy smoothing before position integration (`shift_x += d_shift_x_m`), adding ~150ms of phase lag so `shift_x`/`shift_y` continued integrating in the old direction after the drone stopped and reversed. Additionally, when `flow.get_motion(timeout=0.05)` timed out, `filtered_dx` and `filtered_dy` were not cleared.
-  3. **Premature Ground Airborne Detection (`0.020m` threshold vs `0.028m–0.043m` ground reading):**
-     - On the floor in `disarmed`/`armed` modes (lines 1–120), downward ToF reads `0.028m–0.031m`, and during pre-liftoff spin-up vibration (lines 134–147) reads `0.042m–0.043m`. Because `ground_threshold_norm` was `0.020m` (and flow cutoff was `0.040m`), the controller treated the stationary/vibrating drone on the floor as airborne from frame 0, integrating ground vibration into `sx`/`sy` and tilting `Roll = 1494` before liftoff.
-  4. **Low-Altitude Wallowing (`0.07m–0.14m`) & Throttle Ceiling Saturation (`1674 / 1675 PWM`):**
-     - While banking up to `5°` in ground-effect turbulence on a partially depleted battery, `throttle_pid` (`Kp = 4.8, Ki = 1.2`) took 6 seconds to ramp `Throttle` from `1535` up to `1674 PWM` (saturating against the `1675 PWM` ceiling at line 296) while altitude stayed trapped at `0.07m–0.14m`.
-- **Adjustments Made:**
-  - **Overdamped Horizontal PIDs (`roll_pid`, `pitch_pid`):** Tuned to `Kp = 0.65, Ki = 0.02, Kd = 0.55` (`integral_limit = ±0.15`). High damping-to-proportional ratio ($K_d / K_p \approx 0.85$) brakes horizontal velocity *before* crossing `(0, 0)`, and minimal `Ki = 0.02` eliminates integral-windup toilet-bowling.
-  - **Reduced Optical Flow Phase Lag & Cleared Filter on Timeout (`sensor_real.py`):** Raised `ALPHA_FLOW` from `0.2` to `0.6` (`ALPHA_VEL = 0.3`) and explicitly zeroed `filtered_dx` and `filtered_dy` on `get_motion` timeout and below the ground threshold.
-  - **Raised Ground Threshold to `0.045m`:** Updated `ground_threshold_norm = 0.045 / 3.0` in `FlightController` and `GROUND_ALT_THRESHOLD = 0.045` in `SensorReal` so resting (`~0.030m`) and spin-up vibration (`~0.043m`) never trigger premature PID windup or ground tilts.
-  - **Boosted Vertical Climb Adaptation & Ceiling Headroom (`throttle_pid`):** Updated `throttle_pid` to `Kp = 5.2, Ki = 1.8, Kd = 2.2` and expanded `max_climb_correction` from `140.0` to `165.0` (`1700 PWM` ceiling) so the drone climbs briskly out of ground effect even on sagged batteries.
-- **Validation Status:** Local unit tests passed (`12/12 OK`). Ready for Raspberry Pi verification.
-
-### Entry 10 — Decoupling Throttle Integral Threshold from Horizontal Airborne Gate to Fix Liftoff Deadlock (2026-10-27)
-- **Files Modified:**
-  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)
-  - [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
-  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md)
-- **Telemetry Observations (`logs/inference.log`, flight lines 387–594):**
-  1. **Ground Liftoff Catch-22 Deadlock at `1601 PWM` (`alt = 0.0440m < 0.045m`):**
-     - When AI mode engaged at line 387 (`alt = 0.0211m`), the setpoint slewed to `0.4211m` in `1.14s` (line 422), driving proportional throttle (`1535 + 100 * 5.2 * error`) to `1601 PWM`.
-     - At `1601 PWM`, the drone unweighted on its landing gear to `alt = 0.0440m` (lines 451–456) — **1mm shy of the `0.045m` threshold** set in Entry 9!
-     - Because `ground_threshold_norm = 0.045 / 3.0` also gated `throttle_pid`'s integral (`enable_integral = False`), `Throttle` could never increase past `1602 PWM` without crossing `0.045m`, and the drone could not cross `0.045m` on this battery state without the integral adding `+20 PWM` above `1602 PWM`. As a result, `Throttle` stayed frozen at `1600–1603 PWM` (`Roll = 1500, Pitch = 1500`) for 5.8s until manual disarm.
-- **Adjustments Made:**
-  - **Decoupled Throttle Integral Threshold (`ground_threshold_norm = 0.018 / 3.0`) from Horizontal Airborne Gate (`xy_airborne_threshold_norm = 0.050 / 3.0`):**
-    - `throttle_pid` now enables integral accumulation whenever `alt >= 0.018m` (active on the ground at `~0.021–0.030m`), so `Throttle` smoothly continues ramping past `1601 PWM` (`+24 PWM/s` via `Ki = 1.8`) until the quad breaks ground contact and lifts off cleanly regardless of battery state.
-    - `roll_pid`, `pitch_pid`, `yaw_pid`, and horizontal reference origin isolation (`ref_shift_x_norm`, `ref_shift_y_norm`) are gated by `xy_airborne_threshold_norm = 0.050 / 3.0` (`5.0cm`), keeping `Roll` and `Pitch` strictly locked at `1500 PWM` with zero horizontal integral windup until the drone is genuinely airborne above `0.050m`.
-- **Validation Status:** Local unit tests passed (`12/12 OK`). Ready for Raspberry Pi verification.
-
-### Entry 11 — Horizontal Trim Authority, D-Term Tilt-Spike Filtering & Roll/Pitch Slew Limiting (2026-10-27)
-- **Files Modified:**
-  - [`services/drone-inference/pid_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/pid_controller.py)
-  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)
-  - [`services/drone-sensors/sensor_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py)
-  - [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
-  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md)
-- **Telemetry Observations (`logs/inference.log`, flight lines 123–404, 9.5s AI flight on fresh battery):**
-  1. **Vertical Liftoff & Altitude Hold Resolved:** Decoupling `ground_threshold_norm` (`0.018m`) from `xy_airborne_threshold_norm` (`0.050m`) worked cleanly: the drone lifted off at $t=0.30\text{s}$ (`1545 PWM`), peaked gently at `0.512m` without touching the cage ceiling, and hovered around `0.30m–0.48m` (`Throttle` `1520–1589 PWM`).
-  2. **Root Cause 1 of Poor Horizontal Stabilization — Zero Effective Integral Trim Authority (`0.30 PWM` max!):**
-     - With Entry 9's `Ki = 0.02` and `integral_limit = ±0.15`, the maximum possible integral output on `roll_pid` and `pitch_pid` was $100 \times 0.02 \times 0.15 = \mathbf{0.30\text{ PWM}}$ (`0.03°`), which rounds to **`0 PWM`** when cast to integer RC commands!
-     - Because the physical quadcopter has a `~10–14 PWM` (`1.0°–1.4°`) natural CG/battery/accelerometer trim offset (`Roll ≈ 1488 PWM, Pitch ≈ 1514 PWM` required for zero-drift hover), having zero integral trim forced a permanent steady-state position error of $e = \frac{13\text{ PWM}}{100 \times 0.65} = \mathbf{0.20\text{m}}$ (`20cm`). Consequently, the drone drifted out to `sx = +0.212m` (line 216), then hung stuck at `sx = -0.162m to -0.178m` for 2.2s (lines 260–320) and `sy = -0.203m` for 1.5s (lines 325–350) because `Kp = 0.65` only commanded `10–14 PWM` at `16–20cm` error.
-  3. **Root Cause 2 — Optical Flow Rotational Tilt-Coupling Spikes via `d_alpha = 0.6` and Unconstrained Attitude Steps:**
-     - Whenever `Roll` or `Pitch` stepped abruptly, the angular rotation of the drone caused apparent pixel motion on the downward PMW3901 camera. With `0.6 * new_derivative` and `Kd = 0.55`, 1-frame rotational artifacts triggered violent `±35 PWM` D-term kicks in the opposite direction:
-       - At lines 251–255 (`sx = -0.167m -> -0.120m`), `Roll` snapped from `1547 PWM` (`+4.7°` right) to `1489 PWM` (`-1.1°` left, *away* from center!) in `0.11s`, killing the return to `(0, 0)` and stranding the drone at `sx = -0.17m`.
-       - At lines 376–380 (`sy = +0.142m -> +0.117m -> +0.180m`), `Pitch` chattered `1474 -> 1511 -> 1503 -> 1472 -> 1450 PWM` across 4 frames (`0.13s`).
-  4. **Root Cause 3 — 60ms SPI Timeout Freezes in `_poll_flow_loop`:**
-     - `flow.get_motion(timeout=0.05)` plus `time.sleep(0.01)` stalled horizontal updates for `60–100ms` (2–3 frames at lines 216–218 and 259–261) and hard-zeroed `vel_x_norm`/`vel_y_norm` on timeout.
-- **Adjustments Made:**
-  - **Restored Bounded Integral Trim & Proportional Stiffness (`roll_pid`, `pitch_pid`):** Tuned to `Kp = 0.90, Ki = 0.25, Kd = 0.40, integral_limit = ±0.60`. Maximum integral trim is now $100 \times 0.25 \times 0.60 = \mathbf{\pm 15.0\text{ PWM}}$ (`±1.5°`), allowing the controller to learn and cancel battery CG / trim offsets within `~2–3s` without windup circles, while `Kp = 0.90` (`9 PWM` per `10cm`) arrests initial drift within `5–10cm` and `Kd = 0.40` ($K_d / K_p = 0.44$) damps return velocity without stalling `15cm` short of origin.
-  - **Added Derivative Low-Pass Filter Parameter (`d_alpha = 0.25` for Roll/Pitch):** Added `d_alpha` to [`PIDController`](file:///home/rodion/projects/drone-control-center/services/drone-inference/pid_controller.py) (default `0.6` for `throttle_pid`, `0.25` for `roll_pid`/`pitch_pid`), attenuating single-frame optical-flow rotational spikes by `2.4x`.
-  - **Added Roll/Pitch Command Slew Limiter (`max_rp_slew_rate = 180.0 PWM/s`):** Capped Roll/Pitch command rate of change in [`FlightController`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py) to `180 PWM/s` (`18°/s` $\approx 6\text{ PWM}$ per `33ms` frame), preventing `30–60 PWM` single-frame attitude snaps that corrupt the downward optical flow sensor while still reaching a `20 PWM` (`2°`) corrective tilt in `0.11s`.
-  - **Reduced Optical Flow Timeout to `25ms` with Smooth Velocity Decay (`sensor_real.py`):** Lowered `flow.get_motion(timeout=0.025)` and decayed `vel_x_norm`/`vel_y_norm` by `1 - ALPHA_VEL` on timeout instead of hard-zeroing or sleeping an extra 10ms.
-- **Validation Status:** Local unit tests passed (`12/12 OK`). Ready for Raspberry Pi verification.
-
-### Entry 12 — Eliminating Zero-Crossing Integral Overshoot & Strengthening Return Braking (2026-10-27)
-- **Files Modified:**
-  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)
-  - [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
-  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md)
-- **Telemetry Observations (`logs/inference.log`, flight lines 120–358, 8.0s AI flight):**
-  1. **Attitude Chatter Completely Eliminated & Final Hover Dead-Still:**
-     - `d_alpha` filtering and `max_rp_slew_rate` eliminated all single-frame `35–60 PWM` D-term spikes.
-     - Initial climb (`t = 0.0s -> 2.6s`, lines 120–198) had zero altitude overshoot (`alt = 0.366m`), arrested initial X drift at `+0.102m` (half of the previous `+0.212m`), and held `sy` within `[-0.011m, +0.033m]`.
-     - In the final `1.0s` of flight (`lines 332–358`), the drone achieved a dead-still hover (`vx ≈ 0, vy ≈ 0`, `alt = 0.333m ± 0.005m`, `front_dist = 0.100m ± 0.004m`, `sx = 0.098m ± 0.003m`, `sy = 0.110m ± 0.002m`) with steady `Roll = 1489–1490, Pitch = 1493–1494`.
-  2. **Root Cause of Mid-Flight Overshoot Swing (`sx -> -0.249m` at line 245, `sy -> -0.230m` at line 284):**
-     - **Integral Windup Fighting Zero-Crossing Braking:** While `sx` was positive (`t = 0.4s -> 3.4s`), `Ki = 0.25` accumulated `-6.2 PWM` of integral. As the drone accelerated back toward `sx = 0` at `-0.26 m/s` (lines 220–223), that `-6.2 PWM` integral canceled out 60% of the `+10.4 PWM` derivative braking (`Roll = 1500–1503` at `sx = 0.0m`), causing the drone to coast past `0` to `-0.249m`. Similarly, while `sy` was negative (`t = 3.8s -> 6.4s`), `pitch_pid.integral` wound up to `+9.1 PWM`, canceling braking at `sy = 0.0m` (line 312, `Pitch = 1495` at `+0.50 m/s`) and holding a residual `+3.4 PWM` offset after the drone stopped at `sy = +0.110m` (lines 333–358).
-     - **Insufficient Return Braking (`Kd = 0.40, d_alpha = 0.25`):** When approaching origin at `0.30–0.45 m/s`, `Kd = 0.40` with `d_alpha = 0.25` did not reverse the tilt angle early enough (`5–8cm` before origin) to bleed off momentum before crossing `0`.
-- **Adjustments Made:**
-  - **Reduced Horizontal Integral (`Ki = 0.06, integral_limit = ±0.50` $\rightarrow \pm 3.0\text{ PWM}$ max):** Prevents integral windup during a `1–2s` excursion (`< 1 PWM` accumulated) from canceling out derivative braking at zero-crossing or holding a post-overshoot position offset, while still trimming up to `±3 PWM` of steady bias.
-  - **Increased Proportional & Derivative Braking (`Kp = 1.00, Kd = 0.65, d_alpha = 0.40, max_rp_slew_rate = 250.0 PWM/s`):**
-    - When drifting away from `0` (`5cm` position + `10 cm/s` velocity), `P` and `D` combine for `11.5 PWM` (`1.15°` tilt) to arrest drift tightly.
-    - When returning toward `0` (`5cm` from origin at `20 cm/s`), `D` (`+13.0 PWM`) dominates `P` (`-5.0 PWM`), applying `+7.4 PWM` braking tilt *before* reaching `(0, 0)` so the drone stops at origin without overshooting.
-- **Validation Status:** Local unit tests passed (`12/12 OK`). Ready for Raspberry Pi verification.
-
-### Entry 13 — Eliminating High-Gain Roll Limit-Cycle Oscillation (2026-10-27)
-- **Files Modified:**
-  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)
-  - [`services/drone-sensors/sensor_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py)
-  - [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
-  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md)
-- **Telemetry Observations (`logs/inference.log`, flight lines 126–463, 11.3s AI flight):**
-  1. **Pitch (`sy`) & Altitude (`alt`) Were Rock-Solid for 10 Seconds:**
-     - From $t=0.0\text{s}$ to $t=9.9\text{s}$ (lines 127–422), `sy` stayed within `[-0.058m, +0.084m]`, and for 3.2 consecutive seconds (`t = 6.0s -> 9.2s`, lines 308–403) held right on origin within `[-0.015m, +0.034m]` (`front_dist` steady at `0.28m–0.34m`, `Pitch` within `1494–1504 PWM`).
-  2. **Why Roll (`sx`) Entered a Limit-Cycle Oscillation (`+0.087m -> -0.241m -> +0.159m -> -0.233m -> +0.173m`):**
-     - On the initial climb (`t = 0.0s -> 2.1s`, lines 127–191), only **`-10 PWM` (`Roll = 1490`, `-1.0°` tilt)** was needed to completely stop rightward drift at `sx = +0.0869m` (`+8.7cm`), and only **`+4 PWM` (`Pitch = 1504`, `+0.4°` tilt)** was needed to stop backward drift at `sy = -0.034m`.
-     - However, with `Kp = 1.00, Kd = 0.65` (3x–4x higher than needed for this high-TWR airframe), as `sx` returned across `0.0m`, `P + D` drove `Roll` to **`1537 PWM` (`+3.7°`)** (line 237), **`1450 PWM` (`-5.0°` hard rail)** (line 272), **`1540 PWM` (`+4.0°`)** (line 406), and **`1450 PWM`** (line 443). Tilting `3.7°–5.0°` accelerated the quadcopter to `0.60–0.80 m/s` inside the small cage (where stopping distance $\frac{v^2}{2a} \approx 27\text{cm}$ exceeds the distance to origin), and unwinding `-50 PWM` at `250 PWM/s` took 6 frames (`0.20s`) after turnaround, sustaining the side-to-side oscillation.
-- **Adjustments Made:**
-  - **Returned Horizontal PIDs to Gentle, Overdamped Indoor Gains (`Kp = 0.48, Ki = 0.08, Kd = 0.35, integral_limit = ±0.80 -> ±6.4 PWM max trim, d_alpha = 0.35`):**
-    - Keeps corrective tilts in the `1.0°–1.5°` (`10–15 PWM`) range that empirically arrested `sx` at `8.7cm` and `sy` at `3.4cm`, preventing the `37–50 PWM` over-tilts that launch the drone across the origin at `0.60+ m/s`.
-    - High damping ratio ($K_d / K_p = 0.73$) smoothly brakes return velocity (`10–15 cm/s`) without slamming into the `±50 PWM` rails.
-    - `Ki = 0.08` (`±6.4 PWM` max) gently trims out the `~4–6 PWM` hover bias without winding up during swings.
-  - **Increased `max_rp_slew_rate` to `350.0 PWM/s` and Set `ALPHA_FLOW = 0.35` (`sensor_real.py`):** Eliminates slew-unwind phase lag at turnaround and smooths optical flow pixel bursts.
-- **Validation Status:** Local unit tests passed (`12/12 OK`). Ready for Raspberry Pi verification.
+### Entry 3 — First Props-ON Tethered Hover Flight Analysis (2026-11-29)
+- **Telemetry Observations ([`logs/inference.log`](file:///home/rodion/projects/drone-control-center/logs/inference.log), lines 275–559):**
+  1. **Airborne Milestone (`6.7 s` flight):** Stage 1 lifted off cleanly at `liftoff_thr = 1614 PWM` (`alt = 0.082 m`), climbed to `0.324 m`, and stayed airborne until manual disarm (`6.7 s`), confirming virtual `MSP2_SENSOR_BARO` eliminated the floor-drop bug.
+  2. **Growing Vertical Oscillation (`~2.45 s` period):** Altitude swung `0.324 m -> 0.139 m -> 0.508 m -> 0.080 m -> 0.672 m` around the `0.408 m` target due to:
+     - Outer-loop `Kp = 12.0, Kd = 0.5` + `inav_thr_deadband = 40.0` cliff jumps (`+43 PWM` to `-66 PWM` across `0.408 m`) and `thr_corr = 0.0` inside `±3 cm` disabling derivative braking during fast crossings.
+     - Inner iNAV `nav_mc_vel_z_i = 50` integrator lag and `nav_mc_hover_thr = 1580` (`34 PWM` below empirical `1614 PWM` liftoff).
+  3. **Horizontal Modes:** Raw PMW3901 flow deltas (`obs[7..8]`) were clean throughout flight, but `NAV POSHOLD` is not active yet (`inav_allow_dead_reckoning = OFF`), leaving Roll/Pitch in `ANGLE` mode.
+- **Validation Status:** Diagnosed; ready for vertical outer/inner damping tune and Gate 4 tethered re-test.
