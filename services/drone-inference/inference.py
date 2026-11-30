@@ -54,7 +54,7 @@ def handle_ai(
 ) -> list:
     """
     Mode: AI. Implements 2-stage soft takeoff followed by iNAV velocity-stick control.
-    Stage 1 (alt < 0.08m before liftoff): gentle ANGLE-mode throttle ramp with AUX2=1000
+    Stage 1 (alt < 0.06m before liftoff): gentle ANGLE-mode throttle ramp with AUX2=1000
       to prevent iNAV NAV ALTHOLD/SURFACE ground integrator windup.
     Stage 2 (airborne): FlightController velocity RC around 1500 PWM with AUX2=1800.
     Format: ['roll', 'pitch', 'throttle', 'yaw', 'aux1', 'aux2']
@@ -84,6 +84,8 @@ def handle_ai(
         else:
             if shift_z <= 0.0:
                 return [1500, 1500, 900, 1500, 1800, 1000]
+            # Pre-seed throttle_pid derivative tracker during ramp so Stage 2 starts with live vertical velocity
+            fc.throttle_pid.compute(current_alt_norm, dt, enable_integral=False)
             fc.takeoff_throttle = min(
                 fc.takeoff_throttle + fc.takeoff_ramp_rate * dt,
                 fc.takeoff_max_throttle,

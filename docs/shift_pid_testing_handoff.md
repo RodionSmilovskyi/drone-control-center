@@ -202,3 +202,32 @@ When reading [`logs/inference.log`](file:///home/rodion/projects/drone-control-c
      - Inner iNAV `nav_mc_vel_z_i = 50` integrator lag and `nav_mc_hover_thr = 1580` (`34 PWM` below empirical `1614 PWM` liftoff).
   3. **Horizontal Modes:** Raw PMW3901 flow deltas (`obs[7..8]`) were clean throughout flight, but `NAV POSHOLD` is not active yet (`inav_allow_dead_reckoning = OFF`), leaving Roll/Pitch in `ANGLE` mode.
 - **Validation Status:** Diagnosed; ready for vertical outer/inner damping tune and Gate 4 tethered re-test.
+
+### Entry 4 — Outer/Inner Vertical Damping, Velocity-Gated Arrival Hold & Deadband Reduction (2026-11-29)
+- **Files / Config Modified:**
+  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)
+  - [`tests/test_inference_altitude.py`](file:///home/rodion/projects/drone-control-center/tests/test_inference_altitude.py)
+  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md)
+  - iNAV CLI: `nav_mc_hover_thr = 1610`, `nav_mc_vel_z_p = 80`, `nav_mc_vel_z_i = 20`, `nav_mc_vel_z_d = 15`, `nav_mc_manual_climb_rate = 60`, `alt_hold_deadband = 20`, `pos_hold_deadband = 10`
+- **Adjustments Made:**
+  - Tuned `throttle_pid` (`Kp = 8.0, Kd = 4.0, d_alpha = 0.4`), raised `takeoff_max_throttle` (`1620 -> 1660 PWM`), tightened Stage 2 throttle clamps (`+160 / -120 PWM`, `[1350, 1700]`), reduced MSP deadbands (`inav_thr_deadband = 20.0`, `inav_rp_deadband = 10.0`), raised `_apply_deadband_offset` `min_threshold = 3.0`, tuned `roll_pid`/`pitch_pid` (`Kp = 1.0, Kd = 0.25, d_alpha = 0.4`), and gated the `1500 PWM` arrival hold on both `±4 cm` and settled vertical speed (`<= 9 cm/s`).
+- **Validation Status (`logs/inference.log`, 2026-11-29 19:09:32, lines 162–533):**
+  - **15/15 WSL unit tests passed.**
+  - **9.7 s converging props-ON flight:** Growing oscillation eliminated (`0.571 m -> 0.157 m -> 0.382 m -> 0.244 m -> 0.413 m -> 0.303..0.309 m ± 3 mm`), holding `RC[2] = 1500 PWM` cleanly on Peaks 2 and 3, with horizontal excursions contained inside `~4 cm` (`sx: -0.054..-0.017 m`, `sy: +0.049..+0.092 m`). Revealed an initial `0.571 m` liftoff pop and `~10 cm` late-flight droop (`0.306 m` vs `0.411 m`).
+
+### Entry 5 — Stage 1 Liftoff Handoff Polish & Derivative Pre-Seeding (2026-11-29)
+- **Files / Config Modified:**
+  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)
+  - [`services/drone-inference/inference.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py)
+  - [`tests/test_inference_altitude.py`](file:///home/rodion/projects/drone-control-center/tests/test_inference_altitude.py)
+  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md)
+  - [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
+  - Paired iNAV CLI updates: `set nav_mc_hover_thr = 1625`, `set nav_mc_vel_z_i = 30`
+- **Telemetry Observations (`logs/inference.log`, 2026-11-29 19:09:32, lines 239–275 & 500–532):**
+  1. **Initial Liftoff Overshoot (`0.571 m`):** Stage 1 (`takeoff_alt_threshold_m = 0.08 m`, `takeoff_ramp_rate = 150 PWM/s`) kept ramping to `1619 PWM` even after the quad was climbing through `0.057–0.078 m`, entering Stage 2 at `+31 -> +62 cm/s`. Because Stage 1 did not call `throttle_pid.compute(...)`, Stage 2 frame 1 (line 246) had `derivative = 0.0` and fired a `1600 PWM` climb kick on top of the upward surge.
+  2. **`~10 cm` Steady-State Droop (`0.306 m` vs `0.411 m`):** `nav_mc_hover_thr = 1610` was slightly below sagged hover (`~1625 PWM`) and `nav_mc_vel_z_i = 20` integrated slowly against gentle `+3.5 cm/s` climb commands (`RC[2] = 1548`).
+- **Adjustments Made:**
+  - Lowered `takeoff_alt_threshold_m` (`0.08 -> 0.06 m`) and softened `takeoff_ramp_rate` (`150.0 -> 120.0 PWM/s`) in `FlightController`.
+  - Pre-seeded `fc.throttle_pid.compute(current_alt_norm, dt, enable_integral=False)` during Stage 1 in `handle_ai` so `throttle_pid` enters Stage 2 with live vertical velocity tracking.
+  - Updated iNAV CLI target trim to `nav_mc_hover_thr = 1625` and `nav_mc_vel_z_i = 30`.
+- **Validation Status:** Pending WSL unit tests and on-device tethered hover re-test.

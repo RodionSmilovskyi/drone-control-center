@@ -28,9 +28,9 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertEqual(rc_stage1[4], 1800)
         self.assertEqual(rc_stage1[5], 1000)
 
-        # Once lifted past 0.08m threshold, Stage 2 engages NAV modes relative to ground ref_alt_norm
+        # Once lifted past 0.06m threshold, Stage 2 engages NAV modes relative to ground ref_alt_norm
         obs_lifted = np.array([0.09, 1.5, 0.0, 0.0, 0.0, 0.0, 101.0, 0.0, 0.0], dtype=np.float64)
-        rc_climb = handle_ai(obs_lifted, self.fc, dt=0.033, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
+        rc_climb = handle_ai(obs_lifted, self.fc, dt=0.3, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
         self.assertEqual(rc_climb[5], 1800)
         self.assertAlmostEqual(self.fc.ref_alt_norm + shift_z, 0.4 / MAX_ALTITUDE, places=5)
         self.assertGreater(rc_climb[2], int(self.fc.hover_throttle + self.fc.inav_thr_deadband))
@@ -155,26 +155,27 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertEqual(rc_idle, [1500, 1500, 900, 1500, 1800, 1000])
         self.assertFalse(self.fc.airborne)
 
-        # Stage 1: Ramps from 1200 at 150 PWM/s, keeps AUX2=1000 and Roll/Pitch/Yaw=1500
+        # Stage 1: Ramps from 1200 at 120 PWM/s, seeds derivative tracker, keeps AUX2=1000 and Roll/Pitch/Yaw=1500
         rc_step1 = handle_ai(obs_ground, self.fc, dt=0.05, desired_shift_z=0.2, desired_shift_x=0.5, desired_shift_y=-0.5)
-        self.assertEqual(rc_step1, [1500, 1500, 1208, 1500, 1800, 1000])
+        self.assertEqual(rc_step1, [1500, 1500, 1206, 1500, 1800, 1000])
         self.assertFalse(self.fc.airborne)
+        self.assertIsNotNone(self.fc.throttle_pid.last_measurement)
 
         # Continue ramping for 4.0s -> caps cleanly at takeoff_max_throttle (1660 PWM)
         for _ in range(80):
             rc_cap = handle_ai(obs_ground, self.fc, dt=0.05, desired_shift_z=0.2)
         self.assertEqual(rc_cap, [1500, 1500, 1660, 1500, 1800, 1000])
 
-        # Stage 2 handoff: crossing 0.08m latches airborne=True, records liftoff_throttle, sets AUX2=1800
-        obs_air = np.array([0.085, 1.5, 0.0, 0.0, 0.0, 0.0, 101.0, 0.0, 0.0], dtype=np.float64)
+        # Stage 2 handoff: crossing 0.06m latches airborne=True, records liftoff_throttle, sets AUX2=1800
+        obs_air = np.array([0.065, 1.5, 0.0, 0.0, 0.0, 0.0, 101.0, 0.0, 0.0], dtype=np.float64)
         rc_handoff = handle_ai(obs_air, self.fc, dt=0.033, desired_shift_z=0.2)
         self.assertTrue(self.fc.airborne)
         self.assertEqual(self.fc.liftoff_throttle, 1660.0)
         self.assertEqual(rc_handoff[4], 1800)
         self.assertEqual(rc_handoff[5], 1800)
 
-        # Brief dip below 0.08m while airborne keeps AUX2=1800 until handle_armed/handle_disarmed reset
-        obs_dip = np.array([0.06, 1.5, 0.0, 0.0, 0.0, 0.0, 102.0, 0.0, 0.0], dtype=np.float64)
+        # Brief dip below 0.06m while airborne keeps AUX2=1800 until handle_armed/handle_disarmed reset
+        obs_dip = np.array([0.04, 1.5, 0.0, 0.0, 0.0, 0.0, 102.0, 0.0, 0.0], dtype=np.float64)
         rc_dip = handle_ai(obs_dip, self.fc, dt=0.033, desired_shift_z=0.2)
         self.assertTrue(self.fc.airborne)
         self.assertEqual(rc_dip[5], 1800)
