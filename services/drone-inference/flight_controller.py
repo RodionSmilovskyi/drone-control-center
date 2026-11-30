@@ -12,7 +12,7 @@ class FlightController:
 
     def __init__(self):
         # Outer-loop PD velocity gains around iNAV NAV ALTHOLD / NAV POSHOLD
-        self.throttle_pid = PIDController(Kp=8.0, Ki=0.0, Kd=4.0, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
+        self.throttle_pid = PIDController(Kp=8.0, Ki=0.0, Kd=2.0, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
         self.roll_pid = PIDController(Kp=1.0, Ki=0.0, Kd=0.25, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
         self.pitch_pid = PIDController(Kp=1.0, Ki=0.0, Kd=0.25, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
         self.yaw_pid = PIDController(Kp=0.5, Ki=0.0, Kd=0.1, integral_limit=0.2, integral_min=-0.2)
