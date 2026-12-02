@@ -185,23 +185,25 @@ class SensorReal:
                     if motion is not None and current_time > warmup_end:
                         dx, dy = motion
                         with self.lock:
-                            self.raw_dx += float(dx)
-                            self.raw_dy += float(dy)
-                        
-                        # 3a. Low Pass Filter raw motion
-                        self.filtered_dx = (self.ALPHA_FLOW * dx) + (1.0 - self.ALPHA_FLOW) * self.filtered_dx
-                        self.filtered_dy = (self.ALPHA_FLOW * dy) + (1.0 - self.ALPHA_FLOW) * self.filtered_dy
-
-                        # 3b. Apply Deadbands to filtered motion
-                        f_dx = self.filtered_dx if abs(self.filtered_dx) > self.FLOW_DEADBAND else 0.0
-                        f_dy = self.filtered_dy if abs(self.filtered_dy) > self.FLOW_DEADBAND else 0.0
-
-                        with self.lock:
                             cur_alt = self.altitude
+                            if cur_alt >= self.GROUND_ALT_THRESHOLD:
+                                self.raw_dx += float(dx)
+                                self.raw_dy += float(dy)
+                            else:
+                                self.raw_dx = 0.0
+                                self.raw_dy = 0.0
 
-                        integration_alt = max(0.02, cur_alt)
+                        if cur_alt >= self.GROUND_ALT_THRESHOLD:
+                            # 3a. Low Pass Filter raw motion
+                            self.filtered_dx = (self.ALPHA_FLOW * dx) + (1.0 - self.ALPHA_FLOW) * self.filtered_dx
+                            self.filtered_dy = (self.ALPHA_FLOW * dy) + (1.0 - self.ALPHA_FLOW) * self.filtered_dy
 
-                        if integration_alt >= self.GROUND_ALT_THRESHOLD: 
+                            # 3b. Apply Deadbands to filtered motion
+                            f_dx = self.filtered_dx if abs(self.filtered_dx) > self.FLOW_DEADBAND else 0.0
+                            f_dy = self.filtered_dy if abs(self.filtered_dy) > self.FLOW_DEADBAND else 0.0
+
+                            integration_alt = max(0.02, cur_alt)
+
                             # distance in meters = counts * alt * (2*tan(FOV/2)/RES)
                             d_shift_x_m = f_dx * integration_alt * self.FLOW_METERS_PER_PIXEL_PER_METER
                             d_shift_y_m = f_dy * integration_alt * self.FLOW_METERS_PER_PIXEL_PER_METER
@@ -227,9 +229,8 @@ class SensorReal:
                                 self.vel_y_norm = 0.0
                                 self.filtered_dx = 0.0
                                 self.filtered_dy = 0.0
-                                if cur_alt < self.GROUND_ALT_THRESHOLD:
-                                    self.shift_x = 0.0
-                                    self.shift_y = 0.0
+                                self.shift_x = 0.0
+                                self.shift_y = 0.0
                     time.sleep(0.01)
                 except (RuntimeError, Exception):
                     with self.lock:

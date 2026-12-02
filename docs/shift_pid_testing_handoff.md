@@ -17,7 +17,7 @@ The **Drone Control Center** runs on a **Raspberry Pi Zero 2 W** (512 MB RAM, `D
 1. **`drone-sensors`** ([`sensor_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py), [`sensor.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor.py)):
    - Polls hardware on two isolated background threads so SPI optical-flow timeouts never stall I2C altitude reads:
      - `_poll_tof_loop` (I2C): Downward VL53L1X (`0x30`, GPIO 17 `XSHUT`) and forward VL53L1X (`0x31`, GPIO 27 `XSHUT`).
-     - `_poll_flow_loop` (SPI): PMW3901 optical flow (`CS GPIO 8`), accumulating raw pixel deltas (`raw_dx`, `raw_dy`) under a lock and resetting them atomically on each 30 Hz `read()`.
+     - `_poll_flow_loop` (SPI): PMW3901 optical flow (`CS GPIO 8`), accumulating raw pixel deltas (`raw_dx`, `raw_dy`) under a lock only when `altitude >= 0.045 m` (`GROUND_ALT_THRESHOLD`, zeroed below threshold to suppress floor glare) and resetting them atomically on each 30 Hz `read()`.
    - Writes a **9-element `float64` (72-byte)** array to POSIX Shared Memory (`drone_sensor_data`):
      `[altitude, front_distance, shift_x, shift_y, vel_x, vel_y, timestamp, raw_flow_dx, raw_flow_dy]`.
 
@@ -25,7 +25,7 @@ The **Drone Control Center** runs on a **Raspberry Pi Zero 2 W** (512 MB RAM, `D
    - Streams `MSP_SET_RAW_RC` at 100 Hz from ZMQ `tcp://127.0.0.1:5556`.
    - Injects three fire-and-forget **MSPv2** sensor frames (`send_sensors`) whenever `obs[6]` (`timestamp`) advances or at a 20 Hz keepalive cadence (sending `0, 0` flow deltas on keepalive repeats):
      - `MSP2_SENSOR_RANGEFINDER` (`0x1F01`, `<Bi`): `quality = 255`, `distance_mm` when `altitude_m > 0.005 m` (else `quality = 0, -1`).
-     - `MSP2_SENSOR_OPTICALFLOW` (`0x1F02`, `<Bii`): `quality = 255`, rounded `raw_dx`, `raw_dy`.
+     - `MSP2_SENSOR_OPTICALFLOW` (`0x1F02`, `<Bii`): `quality = 255`, rounded `raw_dx`, `raw_dy` when `altitude_m >= 0.08 m` (`MIN_OPFLOW_ALTITUDE_M`), or `(255, 0, 0)` below `0.08 m` to suppress PMW3901 out-of-focus floor glare while keeping `OPFLOW = OK` for arming.
      - `MSP2_SENSOR_BARO` (`0x1F05`, `<BIfh`): `instance = 0`, monotonic `timeMs`, standard ISA pressure in Pascals computed from VL53L1X `altitude_m` via `altitude_to_pressure_pa()`, and `temp = 2500` (25.00 °C).
 
 3. **`drone-inference`** ([`inference.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py), [`flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)):
@@ -54,7 +54,7 @@ The **Drone Control Center** runs on a **Raspberry Pi Zero 2 W** (512 MB RAM, `D
 > [!NOTE]
 > [`docs/inav_9.1.0_diff_all.txt`](file:///home/rodion/projects/drone-control-center/docs/inav_9.1.0_diff_all.txt) still holds the pre-Baro/pre-Surface baseline (`baro_hardware = DPS310`, `aux 0..3`). Once Gate 4 passes, re-run `diff all` and update [`docs/inav_9.1.0_diff_all.txt`](file:///home/rodion/projects/drone-control-center/docs/inav_9.1.0_diff_all.txt).
 
-- **Receiver & Sensors:** `receiver_type = MSP`, `map = AETR`, `rangefinder_hardware = MSP`, `opflow_hardware = MSP`, `baro_hardware = MSP`, `inav_reset_altitude = EACH_ARM`, `inav_w_z_baro_p = 1.5`, `inav_w_z_baro_v = 1.5`, `inav_max_surface_altitude = 200`, `inav_w_z_surface_p = 3.500`, `inav_w_z_surface_v = 6.100`, `inav_allow_dead_reckoning = OFF`, `debug_mode = ALTITUDE`.
+- **Receiver & Sensors:** `receiver_type = MSP`, `map = AETR`, `rangefinder_hardware = MSP`, `opflow_hardware = MSP`, `align_opflow = CW270`, `opflow_scale = 10.500`, `baro_hardware = MSP`, `inav_reset_altitude = EACH_ARM`, `inav_w_z_baro_p = 1.5`, `inav_w_z_baro_v = 1.5`, `inav_max_surface_altitude = 200`, `inav_w_z_surface_p = 3.500`, `inav_w_z_surface_v = 6.100`, `inav_allow_dead_reckoning = ON`, `debug_mode = FLOW`.
 - **Motors, Idle & Battery Compensation:** `motor_pwm_protocol = MULTISHOT`, `motorstop_on_low = OFF`, `throttle_idle = 15`, `feature THR_VBAT_COMP`, `thr_comp_weight = 1.000`, `vbat_max_cell_voltage = 420`.
 - **Navigation & Vertical Loop:** `nav_mc_althold_throttle = MID_STICK`, `nav_mc_hover_thr = 1535`, `alt_hold_deadband = 20`, `pos_hold_deadband = 10`, `nav_mc_auto_climb_rate = 40`, `nav_mc_manual_climb_rate = 60`, `nav_mc_pos_z_p = 50`, `nav_mc_vel_z_p = 80`, `nav_mc_vel_z_i = 30`, `nav_mc_vel_z_d = 15`, `nav_manual_speed = 50`, `nav_auto_speed = 50`, `nav_mc_bank_angle = 15`.
 - **Modes & GPS-less Arming Bypass:**
@@ -105,7 +105,7 @@ The **Drone Control Center** runs on a **Raspberry Pi Zero 2 W** (512 MB RAM, `D
 ## 4. Step-by-Step iNAV Testing Procedure (Raspberry Pi Zero 2 W)
 
 ### Phase 1: Automated Unit Tests
-Run the full unit test suite (currently 15 tests across baro MSP, altitude/shift inference, shared memory, and dashboard sensors):
+Run the full unit test suite (currently 16 tests across baro/opflow MSP, altitude/shift inference, shared memory, and dashboard sensors):
 ```bash
 python3 -m unittest discover -s tests -v
 ```
@@ -245,4 +245,21 @@ When reading [`logs/inference.log`](file:///home/rodion/projects/drone-control-c
   - **Post-Climb Dip & Cage Catch:** During the climb (`0.269 -> 0.417 m`), `throttle_pid`'s `Kd = 4.0` overpowered `Kp = 8.0` and commanded `RC[2] = 1472 -> 1452 PWM` (descent) for `0.68 s` while still `14 cm` below target, causing a dip (`0.417 -> 0.119 m`) before recovering to `0.400 m`. Late in the flight, the drone caught slightly on the protective cage and held flat at `0.307 m` because `NAV POSHOLD` is still disabled (`inav_allow_dead_reckoning = OFF`).
 - **Adjustments Made:**
   - Trimmed `throttle_pid` derivative gain `Kd = 4.0 -> 2.0` in `FlightController` to keep active braking near setpoint without triggering premature descent commands mid-climb.
-- **Validation Status:** WSL unit tests (`15/15`) and syntax checks pending verification; next hardware steps are the disarmed `debug_mode = FLOW_RAW` `align_opflow` / `opflow_scale` bench check and tethered props-ON `NAV POSHOLD` re-test.
+- **Validation Status:** **15/15 WSL unit tests passed (`OK` in `1.027 s`).** Completed `FLOW_RAW` alignment and `NAV POSHOLD` activation verification; led directly into Entry 7's first `NAV POSHOLD` flight test.
+
+### Entry 7 — `align_opflow = CW270` Calibration, `NAV POSHOLD` Activation & Ground-Glare Opflow Guard (2026-12-01)
+- **Files / Config Modified:**
+  - iNAV CLI (`SPEEDYBEEF405MINI`): `set align_opflow = CW270`, `set inav_allow_dead_reckoning = ON`, `set debug_mode = FLOW` (`opflow_scale = 10.500` kept)
+  - [`services/drone-fc/fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py) (`MIN_OPFLOW_ALTITUDE_M = 0.08`)
+  - [`services/drone-sensors/sensor_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py) (ground cutoff gating for `raw_dx`, `raw_dy` below `GROUND_ALT_THRESHOLD = 0.045 m`)
+  - [`tests/test_fc_baro_msp.py`](file:///home/rodion/projects/drone-control-center/tests/test_fc_baro_msp.py) (`test_send_sensors_suppresses_low_altitude_opflow_glare`)
+  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) & [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
+- **Bench & Flight Observations:**
+  - **`FLOW_RAW` Alignment Check:** Under initial `CW0FLIP`, `corr(fy, bx) = -0.91` and `corr(fx, by) = -0.93` (swapped & inverted). After switching to `align_opflow = CW270` (`opflow_scale = 10.500`), disarmed rocking over a textured floor verified `corr(fx, bx) = +0.96` (`rms(bx/fx) = 1.03`) and `corr(fy, by) = +0.94` (`rms(by/fy) = 1.00`).
+  - **`NAV POSHOLD` Activation Check:** With `inav_allow_dead_reckoning = ON`, `HOLD_1500` bench check confirmed `modes = ['ARM', 'ANGLE', 'SURFACE', 'NAV POSHOLD', 'NAV ALTHOLD']` and `nav = [1, 3, 0, 1, 0, 2, 0]`.
+  - **First `NAV POSHOLD` Props-ON Flight ([`logs/inference.log`](file:///home/rodion/projects/drone-control-center/logs/inference.log), `2026-12-01 18:59:11`, lines 1–319):** While stationary on the floor (`alt = 0.010 m`), the PMW3901 (below its `8 cm` minimum focal distance) output continuous floor-glare deltas `raw_dy = +183..+273 px/frame` (`~+5,500 px/s`) for `7.5 s` before liftoff. Because `fc_real.py` forwarded those un-gated deltas with `quality = 255`, iNAV's `NAV POSHOLD` estimator accumulated a large bogus backward velocity/position offset; on liftoff (`alt = 0.062 m`, `AUX2 = 1800`), `NAV POSHOLD` pitched forward into the front barrier (`front_dist: 0.245 -> 0.098 m`) and pinned the drone against the wall until manual disarm.
+- **Adjustments Made:**
+  - Added `MIN_OPFLOW_ALTITUDE_M = 0.08` in [`fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py): `send_sensors()` sends `(255, 0, 0)` in `MSP2_SENSOR_OPTICALFLOW` below `0.08 m` (keeping `OPFLOW = OK` for arming without feeding defocused floor glare into iNAV's position estimator).
+  - Gated `raw_dx`/`raw_dy` accumulation in [`sensor_real.py`](file:///home/rodion/projects/drone-sensors/sensor_real.py) below `GROUND_ALT_THRESHOLD = 0.045 m`.
+  - Added unit test coverage in [`tests/test_fc_baro_msp.py`](file:///home/rodion/projects/drone-control-center/tests/test_fc_baro_msp.py).
+- **Validation Status:** Pending WSL unit tests and tethered props-ON `NAV POSHOLD` re-test on device.

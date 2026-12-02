@@ -8,6 +8,7 @@ from yamspy import MSPy
 MSP2_SENSOR_RANGEFINDER = 0x1F01
 MSP2_SENSOR_OPTICALFLOW = 0x1F02
 MSP2_SENSOR_BARO = 0x1F05
+MIN_OPFLOW_ALTITUDE_M = 0.08
 
 
 def altitude_to_pressure_pa(altitude_m: float) -> float:
@@ -115,7 +116,12 @@ class FCReal:
             self.board.send_RAW_msg(MSP2_SENSOR_RANGEFINDER, data=list(rf_payload))
 
             # 2. Optical Flow (0x1F02): <Bii (uint8 quality, int32 motionX, int32 motionY)
-            of_payload = struct.pack("<Bii", 255, int(round(raw_dx)), int(round(raw_dy)))
+            # Suppress PMW3901 out-of-focus floor glare below minimum focal distance while keeping OPFLOW=OK
+            if altitude_m >= MIN_OPFLOW_ALTITUDE_M:
+                of_dx, of_dy = int(round(raw_dx)), int(round(raw_dy))
+            else:
+                of_dx, of_dy = 0, 0
+            of_payload = struct.pack("<Bii", 255, of_dx, of_dy)
             self.board.send_RAW_msg(MSP2_SENSOR_OPTICALFLOW, data=list(of_payload))
 
             # 3. Barometer (0x1F05): <BIfh (uint8 instance, uint32 timeMs, float pressurePa, int16 temp_cC)

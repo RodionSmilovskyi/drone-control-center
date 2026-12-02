@@ -88,6 +88,24 @@ class TestFCBaroMSP(unittest.TestCase):
         self.assertAlmostEqual(pressure_pa, 101325.0, delta=0.05)
         self.assertEqual(temp_cc, 2500)
 
+    def test_send_sensors_suppresses_low_altitude_opflow_glare(self):
+        fc = self._make_fc()
+
+        # Below MIN_OPFLOW_ALTITUDE_M (0.08m), optical flow deltas must be zeroed while keeping quality=255
+        for low_alt in (0.01, 0.06):
+            fc.board.send_RAW_msg.reset_mock()
+            fc.send_sensors(low_alt, -40.0, 184.0)
+            calls = fc.board.send_RAW_msg.call_args_list
+            self.assertEqual(calls[1].args[0], 0x1F02)
+            self.assertEqual(struct.unpack("<Bii", bytes(calls[1].kwargs["data"])), (255, 0, 0))
+
+        # At or above 0.08m, raw pixel deltas pass through normally
+        fc.board.send_RAW_msg.reset_mock()
+        fc.send_sensors(0.08, -40.0, 184.0)
+        calls = fc.board.send_RAW_msg.call_args_list
+        self.assertEqual(calls[1].args[0], 0x1F02)
+        self.assertEqual(struct.unpack("<Bii", bytes(calls[1].kwargs["data"])), (255, -40, 184))
+
 
 if __name__ == "__main__":
     unittest.main()
