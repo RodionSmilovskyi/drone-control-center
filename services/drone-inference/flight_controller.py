@@ -139,14 +139,16 @@ class FlightController:
         if is_xy_airborne:
             err_x = desired_x_norm - current_shift_x_norm
             err_y = desired_y_norm - current_shift_y_norm
+            # Hold 1500 PWM during stationary hover (desired_shift == 0) so un-gyro-compensated
+            # optical flow integration in sensor_real does not fight iNAV's NAV POSHOLD loop.
             roll_corr = (
                 0.0
-                if abs(err_x) <= self.xy_arrival_tol_norm
+                if (abs(desired_shift_x) <= 1e-6 or abs(err_x) <= self.xy_arrival_tol_norm)
                 else self._apply_deadband_offset(100.0 * roll_out, self.inav_rp_deadband, self.max_rp_correction)
             )
             pitch_corr = (
                 0.0
-                if abs(err_y) <= self.xy_arrival_tol_norm
+                if (abs(desired_shift_y) <= 1e-6 or abs(err_y) <= self.xy_arrival_tol_norm)
                 else self._apply_deadband_offset(100.0 * pitch_out, self.inav_rp_deadband, self.max_rp_correction)
             )
             yaw_corr = float(np.clip(100.0 * yaw_out, -self.max_yaw_correction, self.max_yaw_correction))

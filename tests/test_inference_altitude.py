@@ -123,10 +123,18 @@ class TestInferenceAltitude(unittest.TestCase):
         obs_origin = np.array([0.4, 1.5, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0], dtype=np.float64)
         handle_ai(obs_origin, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
 
-        # Drift in +X (0.3m) and -Y (-0.3m) -> clears pos_hold_deadband (25) with bounded velocity
+        # Stationary hover (desired_shift_x/y == 0) holds 1500 PWM even if un-gyro-compensated obs_drifted shifts
         obs_drifted = np.array([0.4, 1.5, 0.3, -0.3, 0.0, 0.0, 101.0, 0.0, 0.0], dtype=np.float64)
         handle_ai(obs_drifted, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
-        rc = handle_ai(obs_drifted, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
+        rc_stationary = handle_ai(obs_drifted, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertEqual(rc_stationary[0], 1500)
+        self.assertEqual(rc_stationary[1], 1500)
+        self.assertEqual(rc_stationary[3], 1500)
+
+        # Non-zero horizontal shift commands (-0.3m X, +0.3m Y from origin) clear pos_hold_deadband (10)
+        self.fc.reset()
+        handle_ai(obs_origin, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=-0.3, desired_shift_y=0.3)
+        rc = handle_ai(obs_origin, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=-0.3, desired_shift_y=0.3)
         roll, pitch, throttle, yaw, _, _ = rc
         self.assertLess(roll, 1500 - int(self.fc.inav_rp_deadband))
         self.assertGreater(pitch, 1500 + int(self.fc.inav_rp_deadband))
