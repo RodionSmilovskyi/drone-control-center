@@ -139,11 +139,12 @@ class FCReal:
             self.logger.error(f"send_sensors error: {e}")
 
     def read_flight_debug(self):
-        """Reads iNAV navigation state and DEBUG values cleanly without raising on transient serial errors."""
+        """Reads iNAV navigation state, DEBUG values, and attitude cleanly without raising on serial errors."""
         nav_status = []
         debug_vals = []
+        attitude = []
         if not self.board:
-            return nav_status, debug_vals
+            return nav_status, debug_vals, attitude
         try:
             nav_code = MSPy.MSPCodes.get('MSP_NAV_STATUS', 121)
             if self.board.send_RAW_msg(nav_code, data=[]):
@@ -158,7 +159,13 @@ class FCReal:
                 debug_vals = list(self.board.SENSOR_DATA.get('debug', [])[:4])
         except Exception as e:
             self.logger.debug(f"read_flight_debug MSP_DEBUG error: {e}")
-        return nav_status, debug_vals
+        try:
+            if self.board.send_RAW_msg(MSPy.MSPCodes['MSP_ATTITUDE'], data=[]):
+                self.board.process_recv_data(self.board.receive_msg())
+                attitude = [round(float(v), 1) for v in self.board.SENSOR_DATA.get('kinematics', [])[:2]]
+        except Exception as e:
+            self.logger.debug(f"read_flight_debug MSP_ATTITUDE error: {e}")
+        return nav_status, debug_vals, attitude
 
     def close(self):
         """Closes the connection to the flight controller with safe disarm."""

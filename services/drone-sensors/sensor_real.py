@@ -120,7 +120,11 @@ class SensorReal:
             try:
                 self.flow = pmw3901.PMW3901(spi_cs_gpio=SPI_CS_PIN)
                 self.flow.set_rotation(0)
-                self.logger.info("Optical Flow initialized.")
+                if hasattr(self.flow, "spi_dev") and self.flow.spi_dev is not None:
+                    self.flow.spi_dev.max_speed_hz = 500000
+                    self.logger.info(f"Optical Flow initialized (SPI max_speed_hz={self.flow.spi_dev.max_speed_hz}).")
+                else:
+                    self.logger.info("Optical Flow initialized.")
             except Exception as e:
                 self.logger.error(f"Failed to init Optical Flow: {e}")
 
