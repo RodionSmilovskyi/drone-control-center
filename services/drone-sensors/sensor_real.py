@@ -61,6 +61,7 @@ class SensorReal:
         self.ALPHA_FRONT = 0.3
         self.ALPHA_VEL = 0.3
         self.GROUND_ALT_THRESHOLD = 0.045  # Above resting/spin-up ground height (~0.028-0.043m)
+        self.MAX_FLOW_STEP_PX = 120  # Reject physically impossible single-burst PMW3901 SPI spikes
 
         self.filtered_dx = 0.0
         self.filtered_dy = 0.0
@@ -184,6 +185,10 @@ class SensorReal:
                     motion = self.flow.get_motion(timeout=0.025)
                     if motion is not None and current_time > warmup_end:
                         dx, dy = motion
+                        if abs(dx) > self.MAX_FLOW_STEP_PX or abs(dy) > self.MAX_FLOW_STEP_PX:
+                            self.logger.warning(f"Rejected optical flow SPI spike: dx={dx}, dy={dy}")
+                            time.sleep(0.01)
+                            continue
                         with self.lock:
                             cur_alt = self.altitude
                             if cur_alt >= self.GROUND_ALT_THRESHOLD:

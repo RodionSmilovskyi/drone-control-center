@@ -12,7 +12,7 @@ class FlightController:
 
     def __init__(self):
         # Outer-loop PD velocity gains around iNAV NAV ALTHOLD / NAV POSHOLD
-        self.throttle_pid = PIDController(Kp=8.0, Ki=0.0, Kd=2.0, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
+        self.throttle_pid = PIDController(Kp=8.0, Ki=0.0, Kd=0.8, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
         self.roll_pid = PIDController(Kp=1.0, Ki=0.0, Kd=0.25, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
         self.pitch_pid = PIDController(Kp=1.0, Ki=0.0, Kd=0.25, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
         self.yaw_pid = PIDController(Kp=0.5, Ki=0.0, Kd=0.1, integral_limit=0.2, integral_min=-0.2)
@@ -124,6 +124,10 @@ class FlightController:
             abs(alt_error) <= self.alt_arrival_tol_norm
             and abs(self.throttle_pid.derivative) <= self.alt_settle_vel_norm
         ):
+            thr_corr = 0.0
+        elif (alt_error > 0.0 and thr_out < 0.0) or (alt_error < 0.0 and thr_out > 0.0):
+            # In iNAV NAV ALTHOLD (MID_STICK), 1500 PWM is already active 0 m/s braking;
+            # avoid jumping across the deadband into opposite-direction velocity while still short of target.
             thr_corr = 0.0
         else:
             raw_thr_corr = float(np.clip(100.0 * thr_out, self.max_descent_correction, self.max_climb_correction))

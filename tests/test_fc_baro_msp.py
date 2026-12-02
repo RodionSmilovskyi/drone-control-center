@@ -106,6 +106,22 @@ class TestFCBaroMSP(unittest.TestCase):
         self.assertEqual(calls[1].args[0], 0x1F02)
         self.assertEqual(struct.unpack("<Bii", bytes(calls[1].kwargs["data"])), (255, -40, 184))
 
+    def test_send_sensors_suppresses_opflow_spi_glitch(self):
+        fc = self._make_fc()
+
+        # Physically impossible SPI burst spikes (> MAX_OPFLOW_DELTA_PX = 200) must zero flow while keeping quality=255
+        fc.send_sensors(0.34, 32.0, -796.0)
+        calls = fc.board.send_RAW_msg.call_args_list
+        self.assertEqual(calls[1].args[0], 0x1F02)
+        self.assertEqual(struct.unpack("<Bii", bytes(calls[1].kwargs["data"])), (255, 0, 0))
+
+        # Normal in-bounds airborne flow deltas pass through normally
+        fc.board.send_RAW_msg.reset_mock()
+        fc.send_sensors(0.34, 32.0, -45.0)
+        calls = fc.board.send_RAW_msg.call_args_list
+        self.assertEqual(calls[1].args[0], 0x1F02)
+        self.assertEqual(struct.unpack("<Bii", bytes(calls[1].kwargs["data"])), (255, 32, -45))
+
 
 if __name__ == "__main__":
     unittest.main()

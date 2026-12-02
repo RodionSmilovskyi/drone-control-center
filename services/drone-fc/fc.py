@@ -54,6 +54,7 @@ def main():
     sensor_shm_mgr = None
     last_sensor_ts = 0.0
     last_sensor_send_time = 0.0
+    last_debug_log_time = 0.0
     
     # ZMQ Setup to receive RC commands from drone-inference
     context = zmq.Context()
@@ -123,6 +124,14 @@ def main():
                 except Exception:
                     sensor_shm_mgr.close()
                     sensor_shm_mgr = None
+
+            # 2c. Log iNAV NAV_STATUS and DEBUG_FLOW at 5 Hz while armed
+            if rc_commands[4] > 1500 and hasattr(provider, "read_flight_debug"):
+                now_dbg = time.time()
+                if now_dbg - last_debug_log_time >= 0.2:
+                    last_debug_log_time = now_dbg
+                    nav, dbg = provider.read_flight_debug()
+                    logger.info(f"FC_DBG: nav={nav} | dbg={dbg}")
 
             # 3. Update heartbeat (Index 2)
             if hb_shm_mgr is None:

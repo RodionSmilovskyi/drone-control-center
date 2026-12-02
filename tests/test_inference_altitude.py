@@ -77,11 +77,17 @@ class TestInferenceAltitude(unittest.TestCase):
             obs = np.array([alt_m, 1.5, 0.0, 0.0, 0.0, 0.0, 100.0 + idx, 0.0, 0.0], dtype=np.float64)
             rc_fast = handle_ai(obs, self.fc, dt=0.08, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
 
-        # Inside +-4cm tolerance (0.38m vs 0.40m) but climbing rapidly -> active derivative braking (< 1500 - deadband)
-        self.assertLess(rc_fast[2], 1500 - int(self.fc.inav_thr_deadband))
+        # Still below target (0.38m vs 0.40m) while climbing fast -> anti-reversal clamp holds 1500 PWM
+        # (active 0 m/s iNAV braking instead of premature active descent)
+        self.assertEqual(rc_fast[2], 1500)
+
+        # Overshoot above target (0.46m vs 0.40m) triggers active descent (< 1500 - deadband)
+        obs_over = np.array([0.46, 1.5, 0.0, 0.0, 0.0, 0.0, 103.0, 0.0, 0.0], dtype=np.float64)
+        rc_over = handle_ai(obs_over, self.fc, dt=0.08, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertLess(rc_over[2], 1500 - int(self.fc.inav_thr_deadband))
 
         # Once vertical velocity settles at 0.38m, arrival guard holds steady 1500 PWM
-        obs_hold = np.array([0.38, 1.5, 0.0, 0.0, 0.0, 0.0, 103.0, 0.0, 0.0], dtype=np.float64)
+        obs_hold = np.array([0.38, 1.5, 0.0, 0.0, 0.0, 0.0, 104.0, 0.0, 0.0], dtype=np.float64)
         for _ in range(30):
             rc_settled = handle_ai(obs_hold, self.fc, dt=0.08, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
         self.assertEqual(rc_settled[2], 1500)

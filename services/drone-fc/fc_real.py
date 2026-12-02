@@ -9,6 +9,7 @@ MSP2_SENSOR_RANGEFINDER = 0x1F01
 MSP2_SENSOR_OPTICALFLOW = 0x1F02
 MSP2_SENSOR_BARO = 0x1F05
 MIN_OPFLOW_ALTITUDE_M = 0.08
+MAX_OPFLOW_DELTA_PX = 200
 
 
 def altitude_to_pressure_pa(altitude_m: float) -> float:
@@ -116,8 +117,13 @@ class FCReal:
             self.board.send_RAW_msg(MSP2_SENSOR_RANGEFINDER, data=list(rf_payload))
 
             # 2. Optical Flow (0x1F02): <Bii (uint8 quality, int32 motionX, int32 motionY)
-            # Suppress PMW3901 out-of-focus floor glare below minimum focal distance while keeping OPFLOW=OK
-            if altitude_m >= MIN_OPFLOW_ALTITUDE_M:
+            # Suppress PMW3901 out-of-focus floor glare below minimum focal distance and reject SPI spikes
+            # while keeping quality=255 so OPFLOW=OK stays healthy.
+            if (
+                altitude_m >= MIN_OPFLOW_ALTITUDE_M
+                and abs(raw_dx) <= MAX_OPFLOW_DELTA_PX
+                and abs(raw_dy) <= MAX_OPFLOW_DELTA_PX
+            ):
                 of_dx, of_dy = int(round(raw_dx)), int(round(raw_dy))
             else:
                 of_dx, of_dy = 0, 0
@@ -131,6 +137,28 @@ class FCReal:
             self.board.send_RAW_msg(MSP2_SENSOR_BARO, data=list(baro_payload))
         except Exception as e:
             self.logger.error(f"send_sensors error: {e}")
+
+    def read_flight_debug(self):
+        """Reads iNAV navigation state and DEBUG values cleanly without raising on transient serial errors."""
+        nav_status = []
+        debug_vals = []
+        if not self.board:
+            return nav_status, debug_vals
+        try:
+            nav_code = MSPy.MSPCodes.get('MSP_NAV_STATUS', 121)
+            if self.board.send_RAW_msg(nav_code, data=[]):
+                dh = self.board.receive_msg()
+                if dh and 'dataView' in dh:
+                    nav_status = list(dh['dataView'][:7])
+        except Exception as e:
+            self.logger.debug(f"read_flight_debug NAV_STATUS error: {e}")
+        try:
+            if self.board.send_RAW_msg(MSPy.MSPCodes['MSP_DEBUG'], data=[]):
+                self.board.process_recv_data(self.board.receive_msg())
+                debug_vals = list(self.board.SENSOR_DATA.get('debug', [])[:4])
+        except Exception as e:
+            self.logger.debug(f"read_flight_debug MSP_DEBUG error: {e}")
+        return nav_status, debug_vals
 
     def close(self):
         """Closes the connection to the flight controller with safe disarm."""
