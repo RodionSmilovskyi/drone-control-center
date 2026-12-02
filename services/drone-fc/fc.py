@@ -13,6 +13,12 @@ from core.shared_memory_manager import SharedMemoryManager
 from core.drone_logging import setup_logger
 
 DRONE_ENV = os.environ.get("DRONE_ENV", "PI")
+SENSOR_SHM_STALE_SEC = 1.0
+
+
+def is_sensor_shm_stale(sensor_ts: float, now: float, stale_sec: float = SENSOR_SHM_STALE_SEC) -> bool:
+    """Returns True when the sensor SHM timestamp is uninitialized or older than stale_sec."""
+    return (sensor_ts <= 0.0) or ((now - sensor_ts) > stale_sec)
 
 # Determine which provider to use
 if DRONE_ENV == "WSL":
@@ -54,6 +60,8 @@ def main():
     sensor_shm_mgr = None
     last_sensor_ts = 0.0
     last_sensor_send_time = 0.0
+    last_sent_alt = 0.0
+    last_shm_reopen_time = 0.0
     last_debug_log_time = 0.0
     
     # ZMQ Setup to receive RC commands from drone-inference
@@ -113,11 +121,22 @@ def main():
                 try:
                     obs = sensor_shm_mgr.read_array(np.float64, (9,))
                     now = time.time()
-                    sensor_ts = obs[6]
-                    if (sensor_ts > 0 and sensor_ts != last_sensor_ts) or (now - last_sensor_send_time >= 0.05):
+                    sensor_ts = float(obs[6])
+                    if is_sensor_shm_stale(sensor_ts, now):
+                        if now - last_shm_reopen_time >= SENSOR_SHM_STALE_SEC:
+                            age_str = f"{now - sensor_ts:.2f}s" if sensor_ts > 0.0 else "uninitialized"
+                            logger.warning(f"Sensor SHM timestamp stale ({age_str}); reopening SHM segments...")
+                            last_shm_reopen_time = now
+                            sensor_shm_mgr.close()
+                            sensor_shm_mgr = None
+                            if hb_shm_mgr:
+                                hb_shm_mgr.close()
+                                hb_shm_mgr = None
+                    elif (sensor_ts != last_sensor_ts) or (now - last_sensor_send_time >= 0.05):
                         is_new_frame = (sensor_ts != last_sensor_ts)
                         last_sensor_ts = sensor_ts
                         last_sensor_send_time = now
+                        last_sent_alt = float(obs[0])
                         dx = obs[7] if is_new_frame else 0.0
                         dy = obs[8] if is_new_frame else 0.0
                         provider.send_sensors(obs[0], dx, dy)
@@ -131,7 +150,10 @@ def main():
                 if now_dbg - last_debug_log_time >= 0.2:
                     last_debug_log_time = now_dbg
                     nav, dbg, att = provider.read_flight_debug()
-                    logger.info(f"FC_DBG: nav={nav} | dbg={dbg} | att={att}")
+                    shm_age = (now_dbg - last_sensor_ts) if last_sensor_ts > 0 else -1.0
+                    logger.info(
+                        f"FC_DBG: nav={nav} | dbg={dbg} | att={att} | aux2={rc_commands[5]} | alt={last_sent_alt:.3f} | age={shm_age:.2f}s"
+                    )
 
             # 3. Update heartbeat (Index 2)
             if hb_shm_mgr is None:

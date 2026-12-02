@@ -59,10 +59,8 @@ def main():
         print(f"Caught signal {signum}, shutting down...")
         if shm_mgr:
             shm_mgr.close()
-            shm_mgr.unlink()
         if hb_shm_mgr:
             hb_shm_mgr.close()
-            hb_shm_mgr.unlink()
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, shutdown_handler)
@@ -102,10 +100,8 @@ def main():
     finally:
         if shm_mgr:
             shm_mgr.close()
-            shm_mgr.unlink()
         if hb_shm_mgr:
             hb_shm_mgr.close()
-            hb_shm_mgr.unlink()
 
 if __name__ == "__main__":
     main()

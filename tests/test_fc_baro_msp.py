@@ -16,12 +16,23 @@ if "yamspy" not in sys.modules:
         sys.modules["yamspy"] = _yamspy_stub
         _added_yamspy_stub = True
 
+_added_zmq_stub = False
+if "zmq" not in sys.modules:
+    try:
+        import zmq  # noqa: F401
+    except ImportError:
+        sys.modules["zmq"] = MagicMock()
+        _added_zmq_stub = True
+
+import fc  # noqa: E402
 import fc_real  # noqa: E402
 
 
 def tearDownModule():
     if _added_yamspy_stub and "yamspy" in sys.modules:
         del sys.modules["yamspy"]
+    if _added_zmq_stub and "zmq" in sys.modules:
+        del sys.modules["zmq"]
 
 
 class TestFCBaroMSP(unittest.TestCase):
@@ -133,6 +144,13 @@ class TestFCBaroMSP(unittest.TestCase):
         self.assertEqual(nav, [1, 3, 0, 1, 0, 19, 0])
         self.assertEqual(dbg, [-10, 5, 1, 2])
         self.assertEqual(att, [-1.2, 2.4])
+
+    def test_is_sensor_shm_stale(self):
+        now = 1000.0
+        self.assertTrue(fc.is_sensor_shm_stale(0.0, now))
+        self.assertTrue(fc.is_sensor_shm_stale(-1.0, now))
+        self.assertFalse(fc.is_sensor_shm_stale(now - 0.03, now))
+        self.assertTrue(fc.is_sensor_shm_stale(now - 1.5, now))
 
 
 if __name__ == "__main__":

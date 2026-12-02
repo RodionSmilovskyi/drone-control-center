@@ -169,6 +169,9 @@ def main():
                 if sensors_ok and fc_ok:
                     logger.info("Sensors and FC are online. Starting inference loop.")
                     break
+                if hbs[0] > 0 and (time.time() - hbs[0]) > 1.0:
+                    hb_shm_mgr.close()
+                    hb_shm_mgr = None
             except Exception:
                 if hb_shm_mgr:
                     hb_shm_mgr.close()
@@ -177,6 +180,7 @@ def main():
 
     last_sensor_time = 0.0
     last_alt = -999.0
+    last_shm_reopen_time = 0.0
     rc_commands = [1500, 1500, 900, 1500, 1000, 1000]
     try:
         while not shutting_down:
@@ -246,6 +250,17 @@ def main():
             if shm_mgr:
                 try:
                     obs = shm_mgr.read_array(np.float64, (9,))
+                    now = time.time()
+                    if obs[6] > 0 and (now - obs[6]) > 1.0 and (now - last_shm_reopen_time) >= 1.0:
+                        logger.warning(
+                            f"Sensor SHM timestamp stale ({now - obs[6]:.2f}s); reopening SHM segments..."
+                        )
+                        last_shm_reopen_time = now
+                        shm_mgr.close()
+                        shm_mgr = None
+                        if hb_shm_mgr:
+                            hb_shm_mgr.close()
+                            hb_shm_mgr = None
                 except Exception:
                     shm_mgr.close()
                     shm_mgr = None

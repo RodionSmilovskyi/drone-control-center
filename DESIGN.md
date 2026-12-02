@@ -97,7 +97,8 @@ drone-control-center/
 
 *Safety Features:*
 - `unregister_shm()` isolates segments from Python's default `multiprocessing.resource_tracker` so that background services crashing or restarting do not prematurely delete active segments.
-- When `create=True` encounters an existing segment smaller than requested (`existing.size < size`), `SharedMemoryManager` unlinks and recreates the segment at the expanded size.
+- When `create=True` encounters an existing segment smaller than requested (`existing.size < size`), `SharedMemoryManager` unlinks and recreates the segment at the expanded size; otherwise it reuses the existing segment in-place.
+- `drone-sensors` closes without unlinking `drone_sensor_data` and `system_heartbeats` on shutdown/restart so restarted writers reuse the existing POSIX SHM segments in-place without orphaning already-attached readers (`drone-fc`, `drone-inference`, `dashboard.py`). As defense-in-depth, both `drone-fc` and `drone-inference` monitor `obs[6]` (`timestamp`) and heartbeat timestamps and automatically close/reattach if stale (`> 1.0 s`).
 
 ---
 
@@ -137,7 +138,7 @@ drone-control-center/
   - `MSP2_SENSOR_OPTICALFLOW` (`0x1F02`, `<Bii`): `quality = 255` with rounded `raw_dx`, `raw_dy` when `altitude_m >= MIN_OPFLOW_ALTITUDE_M` (`0.08m`) and `abs(raw_dx/raw_dy) <= MAX_OPFLOW_DELTA_PX` (`200`), or `quality = 255, 0, 0` below `0.08m` or on SPI spikes to suppress PMW3901 floor glare and SPI glitches while keeping `OPFLOW` healthy for arming.
   - `MSP2_SENSOR_BARO` (`0x1F05`, `<BIfh`): `instance = 0`, monotonic `timeMs`, ISA pressure (Pascals) from `altitude_m` via `altitude_to_pressure_pa()`, and `temp = 2500` (25.00 °C), replacing the drifting onboard `DPS310` barometer (`baro_hardware = MSP`).
   - Sent fire-and-forget via `send_RAW_msg` without `receive_msg()` because iNAV returns `MSP_RESULT_NO_REPLY` for `0x1F00..0x1FFF` sensor injection commands.
-  - **Armed Telemetry (`FC_DBG`):** While armed (`aux1 > 1500`), `drone-fc` polls `MSP_NAV_STATUS`, `MSP_DEBUG`, and `MSP_ATTITUDE` (`roll, pitch`) at 5 Hz via `read_flight_debug()` and logs `FC_DBG: nav=... | dbg=... | att=...` to `logs/fc.log`.
+  - **Armed Telemetry (`FC_DBG`):** While armed (`aux1 > 1500`), `drone-fc` polls `MSP_NAV_STATUS`, `MSP_DEBUG`, and `MSP_ATTITUDE` (`roll, pitch`) at 5 Hz via `read_flight_debug()` and logs `FC_DBG: nav=... | dbg=... | att=... | aux2=... | alt=... | age=...s` to `logs/fc.log`.
 - **Output:** Dispatches raw RC channels `send_RAW_RC`, streams MSPv2 sensor frames, and maintains connection alive to avoid flight controller failsafe timeouts.
 - **iNAV 9.1.0 Firmware Configuration (`SPEEDYBEEF405MINI`, backup in [`docs/inav_9.1.0_diff_all.txt`](file:///home/rodion/projects/drone-control-center/docs/inav_9.1.0_diff_all.txt)):**
   - Uses `motor_pwm_protocol = MULTISHOT` (avoiding the `TIM3`/`TIM4` `DSHOT300` DMA conflict), `motorstop_on_low = OFF`, and `throttle_idle = 15` (15% = `1150 PWM` idle, exceeding the 4-in-1 ESC's `~1130–1150 PWM` startup threshold while `armed` mode keeps `rc_throttle = 900` below `min_check` so arming succeeds).

@@ -27,7 +27,7 @@ The **Drone Control Center** runs on a **Raspberry Pi Zero 2 W** (512 MB RAM, `D
      - `MSP2_SENSOR_RANGEFINDER` (`0x1F01`, `<Bi`): `quality = 255`, `distance_mm` when `altitude_m > 0.005 m` (else `quality = 0, -1`).
      - `MSP2_SENSOR_OPTICALFLOW` (`0x1F02`, `<Bii`): `quality = 255`, rounded `raw_dx`, `raw_dy` when `altitude_m >= 0.08 m` (`MIN_OPFLOW_ALTITUDE_M`) and `abs(raw_dx/dy) <= 200` (`MAX_OPFLOW_DELTA_PX`), or `(255, 0, 0)` below `0.08 m` or on SPI glitches to suppress floor glare and spikes while keeping `OPFLOW = OK` for arming.
      - `MSP2_SENSOR_BARO` (`0x1F05`, `<BIfh`): `instance = 0`, monotonic `timeMs`, standard ISA pressure in Pascals computed from VL53L1X `altitude_m` via `altitude_to_pressure_pa()`, and `temp = 2500` (25.00 °C).
-   - While armed (`aux1 > 1500`), logs `MSP_NAV_STATUS`, `MSP_DEBUG`, and `MSP_ATTITUDE` at 5 Hz (`FC_DBG: nav=... | dbg=... | att=...`) into `logs/fc.log`.
+   - While armed (`aux1 > 1500`), logs `MSP_NAV_STATUS`, `MSP_DEBUG`, and `MSP_ATTITUDE` at 5 Hz (`FC_DBG: nav=... | dbg=... | att=... | aux2=... | alt=... | age=...s`) into `logs/fc.log`.
 
 3. **`drone-inference`** ([`inference.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py), [`flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)):
    - Runs at 100 Hz over ZMQ `tcp://127.0.0.1:5555` / `5556` using the 6-channel iNAV AUX convention `[roll, pitch, throttle, yaw, aux1, aux2]`:
@@ -308,4 +308,22 @@ When reading [`logs/inference.log`](file:///home/rodion/projects/drone-control-c
 - **Adjustments Made:**
   - Explicitly slowed `self.flow.spi_dev.max_speed_hz = 500000` (500 kHz) in [`sensor_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py) to prevent 4S motor/ESC EMI from corrupting PMW3901 SPI bursts.
   - Added `MSP_ATTITUDE` (`att=[roll, pitch]`) to [`FCReal.read_flight_debug()`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py) and 5 Hz `FC_DBG` logging in [`fc.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc.py), plus unit test coverage in [`tests/test_fc_baro_msp.py`](file:///home/rodion/projects/drone-control-center/tests/test_fc_baro_msp.py).
-- **Validation Status:** Pending WSL unit test verification and tethered props-ON re-test on device.
+- **Validation Status:** **18/18 WSL unit tests passed (`OK` in `1.059 s`).** Confirmed in `2026-12-01 20:00:07` props-ON flight ([`logs/sensor.log`](file:///home/rodion/projects/drone-control-center/logs/sensor.log) = **0 bytes**, zero SPI glitches; [`logs/inference.log`](file:///home/rodion/projects/drone-control-center/logs/inference.log) shows smooth, dropout-free 30 Hz `raw_dx/dy`), while exposing an orphaned-SHM reader bug in `drone-fc` led directly into Entry 11.
+
+### Entry 11 — Persistent SHM Across `drone-sensors` Restarts & Stale-SHM Auto-Reattach (`drone-fc`, `drone-inference`) (2026-12-01)
+- **Files / Config Modified:**
+  - [`services/drone-sensors/sensor.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor.py) (removed `.unlink()` calls on shutdown/restart)
+  - [`services/drone-fc/fc.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc.py) (`is_sensor_shm_stale()`, stale `obs[6]` > `1.0 s` auto-reattach, and `aux2/alt/age` fields on `FC_DBG`)
+  - [`services/drone-inference/inference.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py) (stale `hbs[0]` / `obs[6]` > `1.0 s` auto-reattach)
+  - [`tests/test_shared_memory_manager.py`](file:///home/rodion/projects/drone-control-center/tests/test_shared_memory_manager.py) (`test_writer_restart_without_unlink_preserves_reader_visibility`)
+  - [`tests/test_fc_baro_msp.py`](file:///home/rodion/projects/drone-control-center/tests/test_fc_baro_msp.py) (`test_is_sensor_shm_stale`)
+  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) & [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
+- **Telemetry Observations (`2026-12-01 20:00:07` flight):**
+  - `logs/sensor.log` was completely empty (`0` bytes) and `logs/inference.log` showed smooth 30 Hz optical flow (`raw_dx`, `raw_dy`) throughout flight, proving the 500 kHz SPI clock completely eliminated 4S motor-EMI SPI dropouts.
+  - However, `logs/fc.log` recorded `nav=[0, 0, 0, 1, 0, ...]` (`NAV_MODE_NONE` — `NAV POSHOLD` never engaged) and frozen `dbg=[0, 0, -5, 3]` across all 41 lines (`20:00:08`–`20:00:17`), while `logs/inference.log` showed violent `0.551 -> 0.108 -> 0.621 -> 0.123 -> 0.616 m` altitude oscillation despite identical Stage 2 `AUX2=1800` commands.
+  - **Root Cause:** Restarting `drone-sensors` called `.unlink()` on `drone_sensor_data` and `system_heartbeats` (`sensor.py`). Because `drone-fc` opened `/dev/shm/drone_sensor_data` before `drone-sensors` unlinked and recreated it, `drone-fc` remained pinned to the unlinked POSIX SHM inode sending frozen floor altitude (`~0.011 m`) and `(0, 0)` optical flow to iNAV for the entire flight.
+- **Adjustments Made:**
+  - Stopped `sensor.py` from calling `unlink()` in `shutdown_handler()` and `finally:` so restarted `SharedMemoryManager(..., create=True)` reuses the existing POSIX SHM segments in-place without orphaning open readers.
+  - Added `is_sensor_shm_stale()` and `> 1.0 s` stale-SHM detection + close/reattach logic to [`fc.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc.py) (avoiding forwarding frozen `obs[0]` when stale and logging `aux2`, `alt`, and `age` on `FC_DBG`) and matching `> 1.0 s` stale-SHM close/reattach logic to [`inference.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py).
+  - Added unit test coverage in [`test_shared_memory_manager.py`](file:///home/rodion/projects/drone-control-center/tests/test_shared_memory_manager.py) and [`test_fc_baro_msp.py`](file:///home/rodion/projects/drone-control-center/tests/test_fc_baro_msp.py).
+- **Validation Status:** Pending WSL unit test run and tethered props-ON re-test on device.

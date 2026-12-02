@@ -89,5 +89,26 @@ class TestSharedMemoryManager(unittest.TestCase):
         
         self.assertEqual(error_counter.value, 0, f"Detected {error_counter.value} instances of data tearing!")
 
+    def test_writer_restart_without_unlink_preserves_reader_visibility(self):
+        """
+        Closing a writer without unlinking lets a restarted writer reuse the segment in-place
+        so existing attached readers continue receiving updates without reattaching.
+        """
+        reader = SharedMemoryManager(self.shm_name, self.shm_size, create=False)
+        try:
+            initial = np.full((9,), 1.0, dtype=np.float64)
+            self.mgr.write_array(initial)
+            np.testing.assert_array_equal(reader.read_array(np.float64, (9,)), initial)
+
+            # Simulate writer shutdown without unlinking, followed by writer restart with create=True
+            self.mgr.close()
+            self.mgr = SharedMemoryManager(self.shm_name, self.shm_size, create=True, lock=self.lock)
+
+            updated = np.arange(9, dtype=np.float64) + 10.0
+            self.mgr.write_array(updated)
+            np.testing.assert_array_equal(reader.read_array(np.float64, (9,)), updated)
+        finally:
+            reader.close()
+
 if __name__ == "__main__":
     unittest.main()
