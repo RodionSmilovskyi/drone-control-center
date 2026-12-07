@@ -1,3 +1,5 @@
+diff all
+
 # version
 # INAV/SPEEDYBEEF405MINI 9.1.0 Jul  8 2026 / 02:13:06 (15317503) 
 # GCC-13.2.1 20231009
@@ -23,6 +25,7 @@ defaults noreboot
 # geozone vertices
 
 # features
+feature THR_VBAT_COMP
 feature PWM_OUTPUT_ENABLE
 
 # beeper
@@ -58,6 +61,7 @@ aux 0 0 0 1700 2100
 aux 1 1 0 1700 2100
 aux 2 3 1 1700 2100
 aux 3 11 1 1700 2100
+aux 4 33 1 1700 2100
 
 # Adjustments [adjrange]
 
@@ -85,10 +89,9 @@ set dynamic_gyro_notch_q = 250
 set dynamic_gyro_notch_min_hz = 60
 set dynamic_gyro_notch_mode = 3D
 set setpoint_kalman_q = 200
-set gyro_zero_x = 1
-set gyro_zero_y = -10
-set gyro_zero_z = 2
-set ins_gravity_cmss =  981.928
+set gyro_zero_x = -5
+set gyro_zero_y = -6
+set ins_gravity_cmss =  974.236
 set acc_hardware = ICM42605
 set acczero_y = -8
 set acczero_z = -21
@@ -97,22 +100,32 @@ set accgain_y = 4098
 set accgain_z = 4084
 set rangefinder_hardware = MSP
 set opflow_hardware = MSP
+set align_opflow = CW270
 set align_mag = CW270FLIP
 set mag_hardware = NONE
-set baro_hardware = DPS310
+set baro_hardware = MSP
 set receiver_type = MSP
 set blackbox_rate_denom = 2
 set motor_pwm_protocol = MULTISHOT
 set failsafe_procedure = DROP
+set align_board_roll = 9
+set align_board_pitch = 8
 set applied_defaults = 6
-set pos_hold_deadband = 25
-set alt_hold_deadband = 40
+set alt_hold_deadband = 20
 set airmode_type = THROTTLE_THRESHOLD
+set inav_allow_dead_reckoning = ON
+set inav_reset_altitude = EACH_ARM
+set inav_w_xy_flow_p =  2.000
+set inav_w_xy_flow_v =  4.000
+set inav_w_z_baro_p =  1.500
+set inav_w_z_baro_v =  1.500
+set nav_mc_althold_throttle = MID_STICK
+set nav_user_control_mode = CRUISE
 set nav_auto_speed = 50
 set nav_manual_speed = 50
 set nav_mc_bank_angle = 15
 set nav_mc_auto_climb_rate = 40
-set nav_mc_manual_climb_rate = 40
+set nav_mc_manual_climb_rate = 60
 set debug_mode = FLOW
 
 # control_profile
@@ -129,6 +142,13 @@ set mc_p_yaw = 38
 set mc_i_yaw = 82
 set mc_cd_yaw = 100
 set dterm_lpf_hz = 85
+set nav_mc_vel_z_p = 80
+set nav_mc_vel_z_i = 30
+set nav_mc_vel_z_d = 15
+set nav_mc_vel_xy_p = 55
+set nav_mc_vel_xy_i = 25
+set nav_mc_vel_xy_d = 15
+set nav_mc_vel_xy_ff = 0
 set d_boost_min =  1.000
 set d_boost_max =  1.000
 set antigravity_gain =  2.000
@@ -199,6 +219,7 @@ mixer_profile 2
 battery_profile 1
 
 set throttle_idle =  15.000
+set nav_mc_hover_thr = 1565
 
 # battery_profile
 battery_profile 2
