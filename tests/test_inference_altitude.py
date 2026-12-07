@@ -169,9 +169,9 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertEqual(rc_idle, [1500, 1500, 900, 1500, 1800, 1000])
         self.assertFalse(self.fc.airborne)
 
-        # Stage 1: Ramps from 1200 at 120 PWM/s, seeds derivative tracker, keeps AUX2=1000 and Roll/Pitch/Yaw=1500
+        # Stage 1: Ramps from 1380 at 300 PWM/s, seeds derivative tracker, keeps AUX2=1000 and Roll/Pitch/Yaw=1500
         rc_step1 = handle_ai(obs_ground, self.fc, dt=0.05, desired_shift_z=0.2, desired_shift_x=0.5, desired_shift_y=-0.5)
-        self.assertEqual(rc_step1, [1500, 1500, 1206, 1500, 1800, 1000])
+        self.assertEqual(rc_step1, [1500, 1500, 1395, 1500, 1800, 1000])
         self.assertFalse(self.fc.airborne)
         self.assertIsNotNone(self.fc.throttle_pid.last_measurement)
 
@@ -197,7 +197,7 @@ class TestInferenceAltitude(unittest.TestCase):
         # Armed/disarmed resets airborne flag and ramp throttle
         self.assertEqual(handle_armed(obs_ground, self.fc), [1500, 1500, 900, 1500, 1800, 1000])
         self.assertFalse(self.fc.airborne)
-        self.assertEqual(self.fc.takeoff_throttle, 1200.0)
+        self.assertEqual(self.fc.takeoff_throttle, 1380.0)
         self.assertIsNone(self.fc.liftoff_throttle)
 
 

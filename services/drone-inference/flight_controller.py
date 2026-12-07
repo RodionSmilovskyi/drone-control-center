@@ -40,9 +40,9 @@ class FlightController:
 
         # 2-stage soft takeoff (ANGLE ramp below 0.06m before engaging NAV ALTHOLD/SURFACE)
         self.takeoff_alt_threshold_m = 0.06
-        self.takeoff_start_throttle = 1200.0
+        self.takeoff_start_throttle = 1380.0
         self.takeoff_max_throttle = 1660.0
-        self.takeoff_ramp_rate = 120.0  # PWM per second
+        self.takeoff_ramp_rate = 300.0  # PWM per second
 
         self.ref_alt_norm = None
         self.ref_shift_x_norm = None
