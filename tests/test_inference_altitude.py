@@ -61,7 +61,7 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertEqual(aux1, 1800)
         self.assertEqual(aux2, 1800)
 
-        # Still within arrival tolerances (<= 4cm Z at settled speed <= 9cm/s, and <= 3cm X/Y) -> holds at 1500 PWM
+        # Still within arrival tolerances (<= 4cm Z and <= 3cm X/Y) -> holds at 1500 PWM
         obs_near = np.array([0.42, 1.5, 0.02, -0.02, 0.0, 0.0, 101.0, 0.0, 0.0], dtype=np.float64)
         rc_near = handle_ai(obs_near, self.fc, dt=0.5, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
         self.assertEqual(rc_near[:4], [1500, 1500, 1500, 1500])
@@ -221,6 +221,51 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertFalse(self.fc.airborne)
         self.assertEqual(self.fc.takeoff_throttle, 1380.0)
         self.assertIsNone(self.fc.liftoff_throttle)
+
+    def test_arrival_band_holds_1500_even_on_fast_millimeter_overshoot(self):
+        self.fc.reset()
+        self.fc.ref_alt_norm = 0.0
+        self.fc.airborne = True
+        shift_z = 0.4 / MAX_ALTITUDE
+
+        for idx, alt_m in enumerate([0.30, 0.36, 0.41]):
+            obs = np.array([alt_m, 1.5, 0.0, 0.0, 0.0, 0.0, 300.0 + idx, 0.0, 0.0], dtype=np.float64)
+            rc_fast_over = handle_ai(obs, self.fc, dt=0.08, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
+
+        # +1cm overshoot while moving fast stays inside +-4cm arrival band -> holds 1500 PWM
+        self.assertEqual(rc_fast_over[2], 1500)
+
+        # +6cm overshoot (0.46m vs 0.40m) exits +-4cm band -> active descent command
+        obs_over = np.array([0.46, 1.5, 0.0, 0.0, 0.0, 0.0, 303.0, 0.0, 0.0], dtype=np.float64)
+        rc_over = handle_ai(obs_over, self.fc, dt=0.08, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertLess(rc_over[2], 1480)
+
+    def test_front_wall_repulsion_guard(self):
+        # Clear front distance (0.20m >= 0.16m) -> neutral 1500 pitch
+        self.fc.reset()
+        self.fc.airborne = True
+        obs_clear = np.array([0.4, 0.20, 0.0, 0.0, 0.0, 0.0, 400.0, 0.0, 0.0], dtype=np.float64)
+        rc_clear = handle_ai(obs_clear, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertEqual(rc_clear[1], 1500)
+
+        # Near front wall (0.11m < 0.16m) during stationary hover -> backward pitch command
+        obs_near = np.array([0.4, 0.11, 0.0, 0.0, 0.0, 0.0, 401.0, 0.0, 0.0], dtype=np.float64)
+        rc_near_stat = handle_ai(obs_near, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertLess(rc_near_stat[1], 1500 - int(self.fc.inav_rp_deadband))
+
+        # Near front wall even when desired_shift_y=+0.5 commands forward -> repulsion overrides to backward pitch
+        rc_near_fwd = handle_ai(obs_near, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.5)
+        self.assertLess(rc_near_fwd[1], 1500 - int(self.fc.inav_rp_deadband))
+
+        # Invalid/uninitialized front ToF (0.0m <= 0.01m) -> guard inactive
+        obs_invalid = np.array([0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 402.0, 0.0, 0.0], dtype=np.float64)
+        rc_invalid = handle_ai(obs_invalid, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertEqual(rc_invalid[1], 1500)
+
+        # Below airborne XY threshold (0.02m < 0.050m) even with close wall -> level-liftoff guard keeps 1500 PWM
+        obs_ground = np.array([0.02, 0.10, 0.0, 0.0, 0.0, 0.0, 403.0, 0.0, 0.0], dtype=np.float64)
+        rc_ground = handle_ai(obs_ground, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertEqual(rc_ground[1], 1500)
 
 
 if __name__ == "__main__":

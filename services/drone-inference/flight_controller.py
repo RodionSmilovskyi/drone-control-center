@@ -38,6 +38,10 @@ class FlightController:
         self.max_yaw_correction = 50.0
         self.xy_airborne_threshold_norm = 0.050 / 3.0
 
+        # Front-wall safety repulsion guard (pulls back when front ToF < 0.16m while airborne)
+        self.front_wall_min_dist_m = 0.16
+        self.front_wall_repulse_gain = 800.0
+
         # 2-stage soft takeoff (ANGLE ramp below 0.06m before engaging NAV ALTHOLD/SURFACE)
         self.takeoff_alt_threshold_m = 0.06
         self.takeoff_start_throttle = 1380.0
@@ -78,7 +82,13 @@ class FlightController:
         scaled = deadband + abs(correction)
         return float(sign * min(scaled, max_mag))
 
-    def compute_rc_commands(self, high_level_action: np.ndarray, current_state: np.ndarray, dt: float) -> np.ndarray:
+    def compute_rc_commands(
+        self,
+        high_level_action: np.ndarray,
+        current_state: np.ndarray,
+        dt: float,
+        front_dist_m: float = None,
+    ) -> np.ndarray:
         if np.ndim(current_state) == 0:
             current_alt_norm = float(current_state)
             current_shift_x_norm = 0.0
@@ -120,10 +130,7 @@ class FlightController:
         # 1. Vertical Velocity Command (Throttle around 1500 PWM)
         alt_error = desired_alt_norm - current_alt_norm
         thr_out = self.throttle_pid.compute(current_alt_norm, dt, enable_integral=False)
-        if (
-            abs(alt_error) <= self.alt_arrival_tol_norm
-            and abs(self.throttle_pid.derivative) <= self.alt_settle_vel_norm
-        ):
+        if abs(alt_error) <= self.alt_arrival_tol_norm:
             thr_corr = 0.0
         elif (alt_error > 0.0 and thr_out < 0.0) or (alt_error < 0.0 and thr_out > 0.0):
             # In iNAV NAV ALTHOLD (MID_STICK), 1500 PWM is already active 0 m/s braking;
@@ -155,6 +162,14 @@ class FlightController:
                 if (abs(desired_shift_y) <= 1e-6 or abs(err_y) <= self.xy_arrival_tol_norm)
                 else self._apply_deadband_offset(100.0 * pitch_out, self.inav_rp_deadband, self.max_rp_correction)
             )
+            if front_dist_m is not None and 0.01 < front_dist_m < self.front_wall_min_dist_m:
+                penetration = self.front_wall_min_dist_m - float(front_dist_m)
+                repulse_corr = self._apply_deadband_offset(
+                    -self.front_wall_repulse_gain * penetration,
+                    self.inav_rp_deadband,
+                    self.max_rp_correction,
+                )
+                pitch_corr = min(pitch_corr, repulse_corr)
             yaw_corr = float(np.clip(100.0 * yaw_out, -self.max_yaw_correction, self.max_yaw_correction))
         else:
             roll_corr = 0.0

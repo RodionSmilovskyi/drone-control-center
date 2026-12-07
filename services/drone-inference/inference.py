@@ -100,7 +100,12 @@ def handle_ai(
     current_state = np.array([current_alt_norm, current_shift_x_norm, current_shift_y_norm, 0.0], dtype=np.float32)
 
     # 3. Compute low-level RC commands (4 channels: throttle, roll, pitch, yaw)
-    low_level_rc = fc.compute_rc_commands(high_level_action, current_state, dt=dt)
+    low_level_rc = fc.compute_rc_commands(
+        high_level_action,
+        current_state,
+        dt=dt,
+        front_dist_m=float(obs[1]),
+    )
 
     # reorder to [roll, pitch, throttle, yaw, aux1, aux2]
     rc_throttle, rc_roll, rc_pitch, rc_yaw = low_level_rc.tolist()

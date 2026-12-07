@@ -57,8 +57,8 @@ class SensorReal:
         # Deadbands and Smoothing
         self.FLOW_DEADBAND = 0.05 # Threshold on filtered value to suppress jitter
         self.ALPHA_FLOW = 0.35   # Balanced smoothing on optical flow to suppress tilt-rate noise without excessive lag
-        self.ALPHA_ALT = 0.6     # Lower phase lag for altitude feedback
-        self.ALPHA_FRONT = 0.3
+        self.ALPHA_ALT = 0.75    # Lower phase lag for 30 Hz altitude feedback
+        self.ALPHA_FRONT = 0.5
         self.ALPHA_VEL = 0.3
         self.GROUND_ALT_THRESHOLD = 0.045  # Above resting/spin-up ground height (~0.028-0.043m)
         self.MAX_FLOW_STEP_PX = 120  # Reject physically impossible single-burst PMW3901 SPI spikes
@@ -100,8 +100,10 @@ class SensorReal:
                 time.sleep(0.1)
                 self.sensor_down = adafruit_vl53l1x.VL53L1X(i2c)
                 self.sensor_down.set_address(DOWN_SENSOR_ADDRESS)
+                self.sensor_down.distance_mode = 2
+                self.sensor_down.timing_budget = 33
                 self.sensor_down.start_ranging()
-                self.logger.info("Down-Sensor initialized.")
+                self.logger.info("Down-Sensor initialized (mode=2, timing_budget=33ms).")
             except Exception as e:
                 self.logger.error(f"Failed to init Down-Sensor: {e}")
 
@@ -111,8 +113,10 @@ class SensorReal:
                 time.sleep(0.1)
                 self.sensor_front = adafruit_vl53l1x.VL53L1X(i2c)
                 self.sensor_front.set_address(FRONT_SENSOR_ADDRESS)
+                self.sensor_front.distance_mode = 2
+                self.sensor_front.timing_budget = 33
                 self.sensor_front.start_ranging()
-                self.logger.info("Front-Sensor initialized.")
+                self.logger.info("Front-Sensor initialized (mode=2, timing_budget=33ms).")
             except Exception as e:
                 self.logger.error(f"Failed to init Front-Sensor: {e}")
 
