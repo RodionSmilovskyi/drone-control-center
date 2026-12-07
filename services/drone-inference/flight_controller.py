@@ -12,7 +12,7 @@ class FlightController:
 
     def __init__(self):
         # Outer-loop PD velocity gains around iNAV NAV ALTHOLD / NAV POSHOLD
-        self.throttle_pid = PIDController(Kp=4.0, Ki=0.0, Kd=1.6, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
+        self.throttle_pid = PIDController(Kp=5.5, Ki=0.0, Kd=1.6, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
         self.roll_pid = PIDController(Kp=1.0, Ki=0.0, Kd=0.25, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
         self.pitch_pid = PIDController(Kp=1.0, Ki=0.0, Kd=0.25, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
         self.yaw_pid = PIDController(Kp=0.5, Ki=0.0, Kd=0.1, integral_limit=0.2, integral_min=-0.2)
@@ -21,7 +21,7 @@ class FlightController:
         self.hover_throttle = 1500.0
         self.min_throttle = 1350.0
         self.max_throttle = 1700.0
-        self.max_climb_correction = 80.0
+        self.max_climb_correction = 120.0
         self.max_descent_correction = -60.0
 
         # iNAV deadbands (matching CLI: alt_hold_deadband = 20, pos_hold_deadband = 10)
@@ -38,9 +38,10 @@ class FlightController:
         self.max_yaw_correction = 50.0
         self.xy_airborne_threshold_norm = 0.050 / 3.0
 
-        # Front-wall safety repulsion guard (pulls back when front ToF < 0.16m while airborne)
-        self.front_wall_min_dist_m = 0.16
-        self.front_wall_repulse_gain = 800.0
+        # Front-wall safety repulsion guard (pulls back when front ToF < 0.18m while airborne)
+        self.front_wall_min_dist_m = 0.18
+        self.front_wall_repulse_gain = 2000.0
+        self.front_wall_max_repulse = 180.0
 
         # 2-stage soft takeoff (ANGLE ramp below 0.06m before engaging NAV ALTHOLD/SURFACE)
         self.takeoff_alt_threshold_m = 0.06
@@ -167,7 +168,7 @@ class FlightController:
                 repulse_corr = self._apply_deadband_offset(
                     -self.front_wall_repulse_gain * penetration,
                     self.inav_rp_deadband,
-                    self.max_rp_correction,
+                    self.front_wall_max_repulse,
                 )
                 pitch_corr = min(pitch_corr, repulse_corr)
             yaw_corr = float(np.clip(100.0 * yaw_out, -self.max_yaw_correction, self.max_yaw_correction))

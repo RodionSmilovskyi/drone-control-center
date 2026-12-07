@@ -93,13 +93,13 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertEqual(rc_settled[2], 1500)
 
     def test_vertical_lead_braking_prevents_overshoot_before_setpoint(self):
-        # Simulate ~0.35 m/s climb toward 0.40m target -> 0.40s lead time (Kd/Kp=1.6/4.0) brakes at 1500 PWM by 0.29m
+        # Simulate ~0.35 m/s climb toward 0.40m target -> ~0.29s lead time (Kd/Kp=1.6/5.5) brakes at 1500 PWM by 0.34m
         self.fc.reset()
         self.fc.ref_alt_norm = 0.0
         self.fc.airborne = True
         shift_z = 0.4 / MAX_ALTITUDE
 
-        for idx, alt_m in enumerate([0.15, 0.22, 0.29]):
+        for idx, alt_m in enumerate([0.15, 0.22, 0.29, 0.34]):
             obs = np.array([alt_m, 1.5, 0.0, 0.0, 0.0, 0.0, 200.0 + idx, 0.0, 0.0], dtype=np.float64)
             rc_climb = handle_ai(obs, self.fc, dt=0.20, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
         self.assertEqual(rc_climb[2], 1500)
@@ -129,7 +129,7 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertLess(rc_down[2], 1500 - int(self.fc.inav_thr_deadband))
 
     def test_climb_and_descent_velocity_bounds(self):
-        # Extreme climb command clamps to 1500 + 80 = 1580
+        # Extreme climb command clamps to 1500 + 120 = 1620
         self.fc.reset()
         self.fc.ref_alt_norm = 0.0
         high_action = np.array([2.5 / MAX_ALTITUDE, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -241,21 +241,27 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertLess(rc_over[2], 1480)
 
     def test_front_wall_repulsion_guard(self):
-        # Clear front distance (0.20m >= 0.16m) -> neutral 1500 pitch
+        # Clear front distance (0.20m >= 0.18m) -> neutral 1500 pitch
         self.fc.reset()
         self.fc.airborne = True
         obs_clear = np.array([0.4, 0.20, 0.0, 0.0, 0.0, 0.0, 400.0, 0.0, 0.0], dtype=np.float64)
         rc_clear = handle_ai(obs_clear, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
         self.assertEqual(rc_clear[1], 1500)
 
-        # Near front wall (0.11m < 0.16m) during stationary hover -> backward pitch command
+        # Near front wall (0.11m < 0.18m) during stationary hover -> strong backward pitch (> max_rp_correction)
         obs_near = np.array([0.4, 0.11, 0.0, 0.0, 0.0, 0.0, 401.0, 0.0, 0.0], dtype=np.float64)
         rc_near_stat = handle_ai(obs_near, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
-        self.assertLess(rc_near_stat[1], 1500 - int(self.fc.inav_rp_deadband))
+        self.assertLess(rc_near_stat[1], 1500 - int(self.fc.max_rp_correction))
+        self.assertEqual(rc_near_stat[1], 1350)
 
         # Near front wall even when desired_shift_y=+0.5 commands forward -> repulsion overrides to backward pitch
         rc_near_fwd = handle_ai(obs_near, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.5)
-        self.assertLess(rc_near_fwd[1], 1500 - int(self.fc.inav_rp_deadband))
+        self.assertEqual(rc_near_fwd[1], 1350)
+
+        # Very close front wall (0.05m) clamps cleanly to 1500 - front_wall_max_repulse (1320)
+        obs_very_close = np.array([0.4, 0.05, 0.0, 0.0, 0.0, 0.0, 401.5, 0.0, 0.0], dtype=np.float64)
+        rc_very_close = handle_ai(obs_very_close, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertEqual(rc_very_close[1], 1500 - int(self.fc.front_wall_max_repulse))
 
         # Invalid/uninitialized front ToF (0.0m <= 0.01m) -> guard inactive
         obs_invalid = np.array([0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 402.0, 0.0, 0.0], dtype=np.float64)

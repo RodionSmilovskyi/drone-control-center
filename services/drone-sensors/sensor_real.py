@@ -1,4 +1,5 @@
 import time
+import struct
 import board
 import digitalio
 import adafruit_vl53l1x
@@ -24,6 +25,22 @@ OBSTACLE_SENSOR_SHUT_PIN = board.D27
 DOWN_SENSOR_ADDRESS = 0x30
 FRONT_SENSOR_ADDRESS = 0x31
 SPI_CS_PIN = 8 
+
+VL53L1X_SYSTEM_INTERMEASUREMENT_PERIOD = 0x006C
+VL53L1X_RESULT_OSC_CALIBRATE_VAL = 0x00DE
+VL53L1X_TIMING_BUDGET_MS = 33
+VL53L1X_INTER_MEASUREMENT_MS = 35
+
+
+def set_vl53l1x_inter_measurement_ms(sensor, period_ms: int) -> int:
+    """Configure VL53L1X SYSTEM__INTERMEASUREMENT_PERIOD (0x006C) using ST ULD formula."""
+    osc_raw = sensor._read_register(VL53L1X_RESULT_OSC_CALIBRATE_VAL, 2)
+    clock_pll = struct.unpack(">H", osc_raw)[0] & 0x03FF
+    if clock_pll == 0:
+        raise ValueError("VL53L1X RESULT__OSC_CALIBRATE_VAL (0x00DE) clock_pll is 0")
+    reg_val = int(round(clock_pll * int(period_ms) * 1.075))
+    sensor._write_register(VL53L1X_SYSTEM_INTERMEASUREMENT_PERIOD, struct.pack(">I", reg_val))
+    return reg_val
 
 class SensorReal:
     def __init__(self):
@@ -101,9 +118,20 @@ class SensorReal:
                 self.sensor_down = adafruit_vl53l1x.VL53L1X(i2c)
                 self.sensor_down.set_address(DOWN_SENSOR_ADDRESS)
                 self.sensor_down.distance_mode = 2
-                self.sensor_down.timing_budget = 33
+                self.sensor_down.timing_budget = VL53L1X_TIMING_BUDGET_MS
+                down_reg_info = ""
+                try:
+                    reg_val = set_vl53l1x_inter_measurement_ms(
+                        self.sensor_down, VL53L1X_INTER_MEASUREMENT_MS
+                    )
+                    down_reg_info = f", reg=0x{reg_val:08x}"
+                except Exception as e:
+                    self.logger.warning(f"Failed to set Down-Sensor inter-measurement period: {e}")
                 self.sensor_down.start_ranging()
-                self.logger.info("Down-Sensor initialized (mode=2, timing_budget=33ms).")
+                self.logger.info(
+                    f"Down-Sensor initialized (mode=2, timing_budget={VL53L1X_TIMING_BUDGET_MS}ms, "
+                    f"inter_meas={VL53L1X_INTER_MEASUREMENT_MS}ms{down_reg_info})."
+                )
             except Exception as e:
                 self.logger.error(f"Failed to init Down-Sensor: {e}")
 
@@ -114,9 +142,20 @@ class SensorReal:
                 self.sensor_front = adafruit_vl53l1x.VL53L1X(i2c)
                 self.sensor_front.set_address(FRONT_SENSOR_ADDRESS)
                 self.sensor_front.distance_mode = 2
-                self.sensor_front.timing_budget = 33
+                self.sensor_front.timing_budget = VL53L1X_TIMING_BUDGET_MS
+                front_reg_info = ""
+                try:
+                    reg_val = set_vl53l1x_inter_measurement_ms(
+                        self.sensor_front, VL53L1X_INTER_MEASUREMENT_MS
+                    )
+                    front_reg_info = f", reg=0x{reg_val:08x}"
+                except Exception as e:
+                    self.logger.warning(f"Failed to set Front-Sensor inter-measurement period: {e}")
                 self.sensor_front.start_ranging()
-                self.logger.info("Front-Sensor initialized (mode=2, timing_budget=33ms).")
+                self.logger.info(
+                    f"Front-Sensor initialized (mode=2, timing_budget={VL53L1X_TIMING_BUDGET_MS}ms, "
+                    f"inter_meas={VL53L1X_INTER_MEASUREMENT_MS}ms{front_reg_info})."
+                )
             except Exception as e:
                 self.logger.error(f"Failed to init Front-Sensor: {e}")
 
