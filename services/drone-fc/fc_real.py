@@ -10,6 +10,15 @@ MSP2_SENSOR_OPTICALFLOW = 0x1F02
 MSP2_SENSOR_BARO = 0x1F05
 MIN_OPFLOW_ALTITUDE_M = 0.08
 MAX_OPFLOW_DELTA_PX = 200
+INAV_SENSOR_BARO = 1 << 1
+INAV_SENSOR_HARDWARE_FAILURE = 1 << 15
+MSP_REBOOT_CODE = 68
+
+
+def is_inav_baro_healthy(active_sensors: int) -> bool:
+    """Returns True when iNAV reports BARO active without HARDWARE_FAILURE."""
+    sensors = int(active_sensors)
+    return bool((sensors & INAV_SENSOR_BARO) and not (sensors & INAV_SENSOR_HARDWARE_FAILURE))
 
 
 def altitude_to_pressure_pa(altitude_m: float) -> float:
@@ -20,19 +29,25 @@ def altitude_to_pressure_pa(altitude_m: float) -> float:
 class FCReal:
     """Real provider for the flight controller using MSPy over a serial connection."""
     def __init__(self, serial_port=None, baudrate=115200, max_retries=5):
-        self.logger = logging.getLogger("drone-fc-real")
+        self.logger = logging.getLogger("drone-fc.real")
         self.baudrate = baudrate
+        self.serial_port = serial_port
+        self.max_retries = max_retries
         self.board = None
         self.active_port = None
         self._last_sensor_drop_warn = 0.0
-        
-        # Determine candidate serial ports (auto-detect /dev/ttyACM* and /dev/ttyUSB*)
+
+        self._connect(serial_port=serial_port, max_retries=max_retries)
+        self._ensure_baro_healthy()
+
+    def _connect(self, serial_port=None, max_retries=5):
+        """Discovers serial port, connects MSPy, and runs initialization sequence."""
         if serial_port:
             candidate_ports = [serial_port]
         else:
             detected = sorted(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*"))
             candidate_ports = detected if detected else ["/dev/ttyACM0", "/dev/ttyACM1"]
-        
+
         last_error = None
         for attempt in range(1, max_retries + 1):
             for port in candidate_ports:
@@ -47,7 +62,7 @@ class FCReal:
                         except Exception:
                             pass
                         raise Exception(f"Could not connect to flight controller at {port}")
-                    
+
                     self.board = board
                     self.active_port = port
                     self.logger.info(f"Connected to FC on {port}! Running initialization sequence...")
@@ -64,14 +79,88 @@ class FCReal:
                             pass
                         self.board = None
                     time.sleep(0.5)
-            
+
             time.sleep(0.5)
             # Re-scan ports in case USB re-enumerated during sleep
-            detected = sorted(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*"))
-            if detected:
-                candidate_ports = detected
-                
+            if not serial_port:
+                detected = sorted(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*"))
+                if detected:
+                    candidate_ports = detected
+
         raise Exception(f"Failed to connect to flight controller after {max_retries} attempts. Last error: {last_error}")
+
+    def _query_sensor_status(self):
+        """Queries MSP_STATUS_EX and returns (active_sensors, mode_mask)."""
+        if not self.board:
+            return 0, 0
+        try:
+            if self.board.send_RAW_msg(MSPy.MSPCodes["MSP_STATUS_EX"], data=[]):
+                self.board.process_recv_data(self.board.receive_msg())
+                active_sensors = int(self.board.CONFIG.get("activeSensors", 0))
+                mode_mask = int(self.board.CONFIG.get("mode", 0))
+                return active_sensors, mode_mask
+        except Exception as e:
+            self.logger.debug(f"_query_sensor_status MSP_STATUS_EX error: {e}")
+        return 0, 0
+
+    def _probe_baro_health(self, frames: int = 40, interval_sec: float = 0.04):
+        """Streams MSPv2 sensor frames and polls MSP_STATUS_EX until BARO is healthy or frames expire."""
+        sens, mode = 0, 0
+        for _ in range(frames):
+            self.send_sensors(0.01, 0.0, 0.0)
+            time.sleep(interval_sec)
+            sens, mode = self._query_sensor_status()
+            if is_inav_baro_healthy(sens):
+                break
+        return sens, mode
+
+    def _ensure_baro_healthy(self) -> bool:
+        """
+        Verifies iNAV MSP barometer health at startup; performs a single-shot disarmed
+        MSP_REBOOT if iNAV latched HARDWARE_FAILURE across a drone-fc restart.
+        """
+        if not self.board or self.board.CONFIG.get("flightControllerIdentifier") != "INAV":
+            return True
+
+        sens = int(self.board.CONFIG.get("activeSensors", 0))
+        mode = int(self.board.CONFIG.get("mode", 0))
+        if is_inav_baro_healthy(sens):
+            self.logger.info(f"FC BARO healthy on connect (sens={sens}).")
+            return True
+
+        sens, mode = self._probe_baro_health(frames=40, interval_sec=0.04)
+        if is_inav_baro_healthy(sens):
+            self.logger.info(f"FC BARO activated after MSPv2 sensor probe (sens={sens}).")
+            return True
+
+        if (mode & 1) != 0:
+            self.logger.error(f"FC BARO unhealthy (sens={sens}) while ARMED (mode={mode}); skipping MSP_REBOOT.")
+            return False
+
+        self.logger.warning(
+            f"FC BARO latched unhealthy (sens={sens}, mode={mode}) after MSPv2 probe; "
+            "sending MSP_REBOOT to clear hardware failure..."
+        )
+        try:
+            reboot_code = MSPy.MSPCodes.get("MSP_REBOOT", MSP_REBOOT_CODE)
+            self.board.send_RAW_msg(reboot_code, data=[])
+        except Exception as e:
+            self.logger.warning(f"MSP_REBOOT send error: {e}")
+        try:
+            self.board.__exit__(None, None, None)
+        except Exception:
+            pass
+        self.board = None
+
+        time.sleep(2.5)
+        self._connect(serial_port=self.serial_port, max_retries=self.max_retries)
+        sens, mode = self._probe_baro_health(frames=50, interval_sec=0.04)
+        if is_inav_baro_healthy(sens):
+            self.logger.info(f"FC BARO recovered after MSP_REBOOT (sens={sens}).")
+            return True
+
+        self.logger.error(f"FC BARO still unhealthy after MSP_REBOOT (sens={sens}, mode={mode})!")
+        return False
 
     def _init_sequence(self):
         # Essential initialization sequence to prevent failsafe

@@ -38,8 +38,11 @@ def tearDownModule():
 class TestFCBaroMSP(unittest.TestCase):
     def _make_fc(self):
         fc = fc_real.FCReal.__new__(fc_real.FCReal)
-        fc.logger = logging.getLogger("test-fc-real")
+        fc.logger = logging.getLogger("drone-fc.real")
+        fc.serial_port = None
+        fc.max_retries = 2
         fc.board = MagicMock()
+        fc.board.CONFIG = {}
         return fc
 
     def test_altitude_to_pressure_pa(self):
@@ -172,6 +175,92 @@ class TestFCBaroMSP(unittest.TestCase):
         self.assertTrue(fc.is_sensor_shm_stale(-1.0, now))
         self.assertFalse(fc.is_sensor_shm_stale(now - 0.03, now))
         self.assertTrue(fc.is_sensor_shm_stale(now - 1.5, now))
+
+    def test_is_inav_baro_healthy(self):
+        self.assertTrue(fc_real.is_inav_baro_healthy(179))
+        self.assertFalse(fc_real.is_inav_baro_healthy(32945))
+        self.assertFalse(fc_real.is_inav_baro_healthy(177))
+        self.assertFalse(fc_real.is_inav_baro_healthy(32768 | 2))
+        self.assertFalse(fc_real.is_inav_baro_healthy(0))
+
+    def test_fc_real_logger_is_child_of_drone_fc(self):
+        parent_logger = logging.getLogger("drone-fc")
+        records = []
+
+        class CaptureHandler(logging.Handler):
+            def emit(self, record):
+                records.append(record.getMessage())
+
+        handler = CaptureHandler()
+        parent_logger.addHandler(handler)
+        prev_level = parent_logger.level
+        parent_logger.setLevel(logging.INFO)
+        try:
+            with patch.object(fc_real.FCReal, "_connect"), patch.object(fc_real.FCReal, "_ensure_baro_healthy"):
+                instance = fc_real.FCReal()
+            self.assertEqual(instance.logger.name, "drone-fc.real")
+            self.assertIs(instance.logger.parent, parent_logger)
+            instance.logger.warning("baro-test-propagation")
+            self.assertEqual(records, ["baro-test-propagation"])
+        finally:
+            parent_logger.removeHandler(handler)
+            parent_logger.setLevel(prev_level)
+
+    def test_ensure_baro_healthy_already_ok_skips_probe_and_reboot(self):
+        fc_inst = self._make_fc()
+        fc_inst.board.CONFIG = {"flightControllerIdentifier": "INAV", "activeSensors": 179, "mode": 0}
+        with patch.object(fc_inst, "_probe_baro_health") as probe_mock:
+            ok = fc_inst._ensure_baro_healthy()
+        self.assertTrue(ok)
+        probe_mock.assert_not_called()
+        fc_inst.board.send_RAW_msg.assert_not_called()
+
+    def test_ensure_baro_healthy_recovers_during_probe_without_reboot(self):
+        fc_inst = self._make_fc()
+        fc_inst.board.CONFIG = {"flightControllerIdentifier": "INAV", "activeSensors": 32945, "mode": 524288}
+        with patch.object(fc_inst, "_probe_baro_health", return_value=(179, 0)) as probe_mock, patch.object(
+            fc_inst, "_connect"
+        ) as connect_mock:
+            ok = fc_inst._ensure_baro_healthy()
+        self.assertTrue(ok)
+        probe_mock.assert_called_once()
+        connect_mock.assert_not_called()
+        fc_inst.board.send_RAW_msg.assert_not_called()
+
+    def test_ensure_baro_healthy_reboots_once_when_latched_disarmed(self):
+        fc_inst = self._make_fc()
+        initial_board = fc_inst.board
+        initial_board.CONFIG = {"flightControllerIdentifier": "INAV", "activeSensors": 32945, "mode": 524288}
+        reconnected_board = MagicMock()
+        reconnected_board.CONFIG = {"flightControllerIdentifier": "INAV", "activeSensors": 32945, "mode": 0}
+
+        def fake_reconnect(serial_port=None, max_retries=5):
+            fc_inst.board = reconnected_board
+
+        with patch.object(fc_real.MSPy, "MSPCodes", {"MSP_REBOOT": 68, "MSP_STATUS_EX": 150}), patch.object(
+            fc_inst, "_probe_baro_health", side_effect=[(32945, 524288), (179, 0)]
+        ) as probe_mock, patch.object(fc_inst, "_connect", side_effect=fake_reconnect) as connect_mock, patch(
+            "fc_real.time.sleep"
+        ) as sleep_mock:
+            ok = fc_inst._ensure_baro_healthy()
+
+        self.assertTrue(ok)
+        initial_board.send_RAW_msg.assert_called_once_with(68, data=[])
+        initial_board.__exit__.assert_called_once_with(None, None, None)
+        sleep_mock.assert_called_once_with(2.5)
+        connect_mock.assert_called_once_with(serial_port=None, max_retries=2)
+        self.assertEqual(probe_mock.call_count, 2)
+
+    def test_ensure_baro_healthy_refuses_reboot_when_armed(self):
+        fc_inst = self._make_fc()
+        fc_inst.board.CONFIG = {"flightControllerIdentifier": "INAV", "activeSensors": 32945, "mode": 9}
+        with patch.object(fc_real.MSPy, "MSPCodes", {"MSP_REBOOT": 68, "MSP_STATUS_EX": 150}), patch.object(
+            fc_inst, "_probe_baro_health", return_value=(32945, 9)
+        ), patch.object(fc_inst, "_connect") as connect_mock:
+            ok = fc_inst._ensure_baro_healthy()
+        self.assertFalse(ok)
+        fc_inst.board.send_RAW_msg.assert_not_called()
+        connect_mock.assert_not_called()
 
 
 if __name__ == "__main__":

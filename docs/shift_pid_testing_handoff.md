@@ -380,4 +380,21 @@ When reading [`logs/inference.log`](file:///home/rodion/projects/drone-control-c
   - Halved `throttle_pid.Kp` (`8.0 -> 4.0`) and doubled `throttle_pid.Kd` (`0.8 -> 1.6`) in [`flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py) to raise derivative lead time from `0.10 s` to `0.40 s`, triggering the anti-reversal `1500 PWM` active brake earlier on fast climbs so iNAV's `~0.25 s` lagged `fc_alt` settles smoothly onto `0.40 m`.
   - Tightened Stage 2 outer vertical bounds to `+80 / -60 PWM` (`[1440, 1580]`), preventing large climb/dive kicks against `NAV ALTHOLD` (`nav_mc_manual_climb_rate = 60`).
   - Added `test_vertical_lead_braking_prevents_overshoot_before_setpoint` in [`test_inference_altitude.py`](file:///home/rodion/projects/drone-control-center/tests/test_inference_altitude.py).
-- **Validation Status:** Pending WSL unit test run and tethered props-ON re-test on device.
+- **Validation Status:**
+  - WSL unit tests passed (`22/22` `OK`).
+  - **Blocked on `19:35:45` & `19:36:14` flights (`sens=32945`):** Both flights occurred right after `systemctl restart drone-fc` while the FC stayed powered, so iNAV latched `BARO` `HARDWARE_FAILURE` (`sens=32945`, `mode=9`, `nav=[0, 0, ...]`), leaving the quad in raw `ANGLE` mode (`0.10 <-> 0.59 m` bounce). Entry 15's `Kp=4.0, Kd=1.6` tune is still awaiting a valid `sens=179` (`NAV ALTHOLD`) flight (see Entry 16).
+
+### Entry 16 — `FCReal` Child Logger (`drone-fc.real`) & Automatic Startup `MSP_REBOOT` Recovery for Latched MSP BARO `HARDWARE_FAILURE` (2026-12-06)
+- **Files / Config Modified:**
+  - [`services/drone-fc/fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py) (`is_inav_baro_healthy()`, `_connect()`, `_query_sensor_status()`, `_probe_baro_health()`, `_ensure_baro_healthy()`, logger `"drone-fc.real"`)
+  - [`tests/test_fc_baro_msp.py`](file:///home/rodion/projects/drone-control-center/tests/test_fc_baro_msp.py) (6 unit tests for `is_inav_baro_healthy`, logger hierarchy, probe recovery, single-shot disarmed `MSP_REBOOT`, and armed safety guard)
+  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) & [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
+- **Root Cause & Telemetry Evidence (`logs/fc.log`, `logs/inference.log`, `journalctl -u drone-fc`):**
+  - At `19:31:28`, `drone-fc` (PID 2978) was healthy (`sens=179`, `mode=21513`, `nav=[1, 3, ...]`, `fc_alt` live).
+  - At `19:35:18`, `systemctl restart drone-fc` stopped `drone-fc` for `3 s` (`19:35:18 -> 19:35:21`) while the SpeedyBee F405 Mini stayed powered. During that gap without `MSP2_SENSOR_BARO` (`0x1F05`) frames, iNAV 9.1.0 timed out `baro_hardware = MSP` and permanently latched `activeSensors=32945` (`HARDWARE_FAILURE` set, `BARO` cleared) + `armingDisableFlags=32776`, already present when PID 3271 connected at `19:35:21`.
+  - Despite `58 s` of continuous 30 Hz `send_sensors()` (`19:35:21 -> 19:36:19`), iNAV kept `sens=32945` and `fc_alt=-0.06` latched, blocking `NAV ALTHOLD / NAV POSHOLD / SURFACE` (`mode=9`) and causing raw-throttle `ANGLE` bouncing (`0.10 <-> 0.59 m`) on both the `19:35:45` and `19:36:14` runs.
+  - `FCReal` also logged to `"drone-fc-real"` instead of `"drone-fc.real"`, preventing `FCReal` warnings/errors from reaching `logs/fc.log`.
+- **Adjustments Made:**
+  - Changed `FCReal` logger to `"drone-fc.real"` so all `FCReal` logs propagate to `drone-fc`'s `logs/fc.log` handler.
+  - Added startup `_ensure_baro_healthy()` in [`fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py): if iNAV reports unhealthy BARO on connect, streams `0x1F01/0x1F02/0x1F05` probes for up to `1.6 s` (`40 x 0.04 s`) to allow fresh-boot calibration; if still latched unhealthy while disarmed (`(mode & 1) == 0`), executes a single-shot `MSP_REBOOT` (`68`), waits `2.5 s`, reconnects, and re-probes up to `2.0 s` (`50 x 0.04 s`). Never reboots if armed.
+- **Validation Status:** **28/28 local unit tests passed (`OK` in `26.324 s`).** Pending on-device unit tests, `systemctl restart drone-fc` recovery check (`sens=179`), and tethered props-ON re-test of Entry 15's vertical PD tune.
