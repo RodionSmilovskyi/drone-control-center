@@ -144,15 +144,15 @@ def main():
                     sensor_shm_mgr.close()
                     sensor_shm_mgr = None
 
-            # 2c. Log iNAV NAV_STATUS, DEBUG_FLOW, and ATTITUDE at 5 Hz while armed
+            # 2c. Log iNAV NAV_STATUS, DEBUG_FLOW, ATTITUDE, STATUS_EX, and ALTITUDE at 5 Hz while armed
             if rc_commands[4] > 1500 and hasattr(provider, "read_flight_debug"):
                 now_dbg = time.time()
                 if now_dbg - last_debug_log_time >= 0.2:
                     last_debug_log_time = now_dbg
-                    nav, dbg, att = provider.read_flight_debug()
+                    nav, dbg, att, sens, mode, fc_alt = provider.read_flight_debug()
                     shm_age = (now_dbg - last_sensor_ts) if last_sensor_ts > 0 else -1.0
                     logger.info(
-                        f"FC_DBG: nav={nav} | dbg={dbg} | att={att} | aux2={rc_commands[5]} | alt={last_sent_alt:.3f} | age={shm_age:.2f}s"
+                        f"FC_DBG: nav={nav} | dbg={dbg} | att={att} | sens={sens} | mode={mode} | fc_alt={fc_alt:.2f} | aux2={rc_commands[5]} | alt={last_sent_alt:.3f} | age={shm_age:.2f}s"
                     )
 
             # 3. Update heartbeat (Index 2)

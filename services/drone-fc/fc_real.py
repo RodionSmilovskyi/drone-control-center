@@ -24,6 +24,7 @@ class FCReal:
         self.baudrate = baudrate
         self.board = None
         self.active_port = None
+        self._last_sensor_drop_warn = 0.0
         
         # Determine candidate serial ports (auto-detect /dev/ttyACM* and /dev/ttyUSB*)
         if serial_port:
@@ -114,7 +115,7 @@ class FCReal:
                 rf_payload = struct.pack("<Bi", 255, dist_mm)
             else:
                 rf_payload = struct.pack("<Bi", 0, -1)
-            self.board.send_RAW_msg(MSP2_SENSOR_RANGEFINDER, data=list(rf_payload))
+            ok_rf = self.board.send_RAW_msg(MSP2_SENSOR_RANGEFINDER, data=list(rf_payload))
 
             # 2. Optical Flow (0x1F02): <Bii (uint8 quality, int32 motionX, int32 motionY)
             # Suppress PMW3901 out-of-focus floor glare below minimum focal distance and reject SPI spikes
@@ -128,23 +129,39 @@ class FCReal:
             else:
                 of_dx, of_dy = 0, 0
             of_payload = struct.pack("<Bii", 255, of_dx, of_dy)
-            self.board.send_RAW_msg(MSP2_SENSOR_OPTICALFLOW, data=list(of_payload))
+            ok_of = self.board.send_RAW_msg(MSP2_SENSOR_OPTICALFLOW, data=list(of_payload))
 
             # 3. Barometer (0x1F05): <BIfh (uint8 instance, uint32 timeMs, float pressurePa, int16 temp_cC)
             time_ms = int(time.monotonic() * 1000.0) & 0xFFFFFFFF
             pressure_pa = altitude_to_pressure_pa(altitude_m)
             baro_payload = struct.pack("<BIfh", 0, time_ms, pressure_pa, 2500)
-            self.board.send_RAW_msg(MSP2_SENSOR_BARO, data=list(baro_payload))
+            ok_baro = self.board.send_RAW_msg(MSP2_SENSOR_BARO, data=list(baro_payload))
+
+            if not (ok_rf and ok_of and ok_baro):
+                now = time.monotonic()
+                if now - getattr(self, "_last_sensor_drop_warn", 0.0) >= 1.0:
+                    self._last_sensor_drop_warn = now
+                    dropped = []
+                    if not ok_rf:
+                        dropped.append("RF")
+                    if not ok_of:
+                        dropped.append("OPFLOW")
+                    if not ok_baro:
+                        dropped.append("BARO")
+                    self.logger.warning(f"send_sensors MSPv2 frame send returned falsy for: {','.join(dropped)}")
         except Exception as e:
             self.logger.error(f"send_sensors error: {e}")
 
     def read_flight_debug(self):
-        """Reads iNAV navigation state, DEBUG values, and attitude cleanly without raising on serial errors."""
+        """Reads iNAV nav state, DEBUG values, attitude, sensor/mode status, and fused altitude without raising on serial errors."""
         nav_status = []
         debug_vals = []
         attitude = []
+        active_sensors = 0
+        mode_mask = 0
+        fc_alt = 0.0
         if not self.board:
-            return nav_status, debug_vals, attitude
+            return nav_status, debug_vals, attitude, active_sensors, mode_mask, fc_alt
         try:
             nav_code = MSPy.MSPCodes.get('MSP_NAV_STATUS', 121)
             if self.board.send_RAW_msg(nav_code, data=[]):
@@ -165,7 +182,20 @@ class FCReal:
                 attitude = [round(float(v), 1) for v in self.board.SENSOR_DATA.get('kinematics', [])[:2]]
         except Exception as e:
             self.logger.debug(f"read_flight_debug MSP_ATTITUDE error: {e}")
-        return nav_status, debug_vals, attitude
+        try:
+            if self.board.send_RAW_msg(MSPy.MSPCodes['MSP_STATUS_EX'], data=[]):
+                self.board.process_recv_data(self.board.receive_msg())
+                active_sensors = int(self.board.CONFIG.get('activeSensors', 0))
+                mode_mask = int(self.board.CONFIG.get('mode', 0))
+        except Exception as e:
+            self.logger.debug(f"read_flight_debug MSP_STATUS_EX error: {e}")
+        try:
+            if self.board.send_RAW_msg(MSPy.MSPCodes['MSP_ALTITUDE'], data=[]):
+                self.board.process_recv_data(self.board.receive_msg())
+                fc_alt = round(float(self.board.SENSOR_DATA.get('altitude', 0.0)), 2)
+        except Exception as e:
+            self.logger.debug(f"read_flight_debug MSP_ALTITUDE error: {e}")
+        return nav_status, debug_vals, attitude, active_sensors, mode_mask, fc_alt
 
     def close(self):
         """Closes the connection to the flight controller with safe disarm."""

@@ -133,17 +133,38 @@ class TestFCBaroMSP(unittest.TestCase):
         self.assertEqual(calls[1].args[0], 0x1F02)
         self.assertEqual(struct.unpack("<Bii", bytes(calls[1].kwargs["data"])), (255, 32, -45))
 
-    def test_read_flight_debug_returns_nav_dbg_and_attitude(self):
+    def test_send_sensors_warns_when_msp_send_returns_false(self):
+        fc = self._make_fc()
+        fc.board.send_RAW_msg.side_effect = [True, False, True]
+        with patch.object(fc.logger, "warning") as warn_mock:
+            fc.send_sensors(0.40, 0.0, 0.0)
+        warn_mock.assert_called_once()
+        self.assertIn("OPFLOW", warn_mock.call_args.args[0])
+
+    def test_read_flight_debug_returns_nav_dbg_att_status_and_alt(self):
         fc = self._make_fc()
         fc.board.send_RAW_msg.return_value = True
         fc.board.receive_msg.return_value = {"dataView": [1, 3, 0, 1, 0, 19, 0]}
-        fc.board.SENSOR_DATA = {"debug": [-10, 5, 1, 2], "kinematics": [-1.24, 2.36, 19.0]}
-        codes = {"MSP_NAV_STATUS": 121, "MSP_DEBUG": 247, "MSP_ATTITUDE": 108}
+        fc.board.SENSOR_DATA = {"debug": [-10, 5, 1, 2], "kinematics": [-1.24, 2.36, 19.0], "altitude": 0.412}
+        fc.board.CONFIG = {"activeSensors": 179, "mode": 524288}
+        codes = {
+            "MSP_NAV_STATUS": 121,
+            "MSP_DEBUG": 247,
+            "MSP_ATTITUDE": 108,
+            "MSP_STATUS_EX": 150,
+            "MSP_ALTITUDE": 109,
+        }
         with patch.object(fc_real.MSPy, "MSPCodes", codes):
-            nav, dbg, att = fc.read_flight_debug()
+            nav, dbg, att, sens, mode, fc_alt = fc.read_flight_debug()
         self.assertEqual(nav, [1, 3, 0, 1, 0, 19, 0])
         self.assertEqual(dbg, [-10, 5, 1, 2])
         self.assertEqual(att, [-1.2, 2.4])
+        self.assertEqual(sens, 179)
+        self.assertEqual(mode, 524288)
+        self.assertEqual(fc_alt, 0.41)
+
+        fc.board = None
+        self.assertEqual(fc.read_flight_debug(), ([], [], [], 0, 0, 0.0))
 
     def test_is_sensor_shm_stale(self):
         now = 1000.0
