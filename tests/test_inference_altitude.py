@@ -92,6 +92,28 @@ class TestInferenceAltitude(unittest.TestCase):
             rc_settled = handle_ai(obs_hold, self.fc, dt=0.08, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
         self.assertEqual(rc_settled[2], 1500)
 
+    def test_vertical_lead_braking_prevents_overshoot_before_setpoint(self):
+        # Simulate ~0.35 m/s climb toward 0.40m target -> 0.40s lead time (Kd/Kp=1.6/4.0) brakes at 1500 PWM by 0.29m
+        self.fc.reset()
+        self.fc.ref_alt_norm = 0.0
+        self.fc.airborne = True
+        shift_z = 0.4 / MAX_ALTITUDE
+
+        for idx, alt_m in enumerate([0.15, 0.22, 0.29]):
+            obs = np.array([alt_m, 1.5, 0.0, 0.0, 0.0, 0.0, 200.0 + idx, 0.0, 0.0], dtype=np.float64)
+            rc_climb = handle_ai(obs, self.fc, dt=0.20, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertEqual(rc_climb[2], 1500)
+
+        # Modest +6cm overshoot (0.46m vs 0.40m at 0 m/s) commands gentle descent in [1440, 1480]
+        self.fc.reset()
+        self.fc.ref_alt_norm = 0.0
+        self.fc.airborne = True
+        obs_over = np.array([0.46, 1.5, 0.0, 0.0, 0.0, 0.0, 205.0, 0.0, 0.0], dtype=np.float64)
+        handle_ai(obs_over, self.fc, dt=0.10, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
+        rc_over = handle_ai(obs_over, self.fc, dt=0.10, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertGreaterEqual(rc_over[2], 1440)
+        self.assertLessEqual(rc_over[2], 1480)
+
     def test_handle_ai_below_and_above_setpoint_deadband_offset(self):
         # At 0.2m, command +0.6m climb -> outside alt_hold_deadband (20) above 1500
         obs = np.array([0.2, 1.5, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0], dtype=np.float64)
@@ -107,7 +129,7 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertLess(rc_down[2], 1500 - int(self.fc.inav_thr_deadband))
 
     def test_climb_and_descent_velocity_bounds(self):
-        # Extreme climb command clamps to 1500 + 160 = 1660
+        # Extreme climb command clamps to 1500 + 80 = 1580
         self.fc.reset()
         self.fc.ref_alt_norm = 0.0
         high_action = np.array([2.5 / MAX_ALTITUDE, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -115,7 +137,7 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertEqual(rc[0], self.fc.hover_throttle + self.fc.max_climb_correction)
         self.assertLessEqual(rc[0], self.fc.max_throttle)
 
-        # Extreme descent command clamps to 1500 - 120 = 1380
+        # Extreme descent command clamps to 1500 - 60 = 1440
         self.fc.reset()
         self.fc.ref_alt_norm = 0.0
         low_action = np.array([0.1 / MAX_ALTITUDE, 0.0, 0.0, 0.0], dtype=np.float32)

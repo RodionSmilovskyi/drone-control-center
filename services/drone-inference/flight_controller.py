@@ -12,7 +12,7 @@ class FlightController:
 
     def __init__(self):
         # Outer-loop PD velocity gains around iNAV NAV ALTHOLD / NAV POSHOLD
-        self.throttle_pid = PIDController(Kp=8.0, Ki=0.0, Kd=0.8, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
+        self.throttle_pid = PIDController(Kp=4.0, Ki=0.0, Kd=1.6, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
         self.roll_pid = PIDController(Kp=1.0, Ki=0.0, Kd=0.25, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
         self.pitch_pid = PIDController(Kp=1.0, Ki=0.0, Kd=0.25, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
         self.yaw_pid = PIDController(Kp=0.5, Ki=0.0, Kd=0.1, integral_limit=0.2, integral_min=-0.2)
@@ -21,8 +21,8 @@ class FlightController:
         self.hover_throttle = 1500.0
         self.min_throttle = 1350.0
         self.max_throttle = 1700.0
-        self.max_climb_correction = 160.0
-        self.max_descent_correction = -120.0
+        self.max_climb_correction = 80.0
+        self.max_descent_correction = -60.0
 
         # iNAV deadbands (matching CLI: alt_hold_deadband = 20, pos_hold_deadband = 10)
         self.inav_thr_deadband = 20.0

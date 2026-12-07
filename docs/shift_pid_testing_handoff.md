@@ -364,4 +364,20 @@ When reading [`logs/inference.log`](file:///home/rodion/projects/drone-control-c
   - Extended [`FCReal.read_flight_debug()`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py) and `FC_DBG` in [`fc.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc.py) to poll and log `MSP_STATUS_EX` (`sens={activeSensors}`, `mode={mode_mask}`) and `MSP_ALTITUDE` (`fc_alt`) at 5 Hz while armed, and added a 1 Hz rate-limited warning in `send_sensors()` if any MSPv2 sensor `send_RAW_msg` call returns falsy.
   - Trimmed `takeoff_ramp_rate` (`300.0 -> 220.0 PWM/s`) in [`flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py) (`~0.85 s` Stage 1 liftoff from `1380 PWM`) to preserve floor I-term anti-windup while avoiding the `1633 PWM` hot liftoff overshoot.
   - Updated unit test coverage in [`test_fc_baro_msp.py`](file:///home/rodion/projects/drone-control-center/tests/test_fc_baro_msp.py) and [`test_inference_altitude.py`](file:///home/rodion/projects/drone-control-center/tests/test_inference_altitude.py).
-- **Validation Status:** Pending WSL unit test run, on-FC `align_board_pitch = 5` verification, and tethered props-ON hover test on device.
+- **Validation Status:**
+  - **21/21 WSL unit tests passed (`OK` in `1.143 s`).**
+  - **On-FC Pitch Trim:** Applied `set align_board_pitch = 5` + `save` on `SPEEDYBEEF405MINI`; disarmed `NEW_FLOOR_ATTITUDE` (`n=15`) verified `roll=+0.10 deg | pitch=+0.50 deg`.
+  - **Props-ON Flight (`2026-12-06 19:31:20`, [`logs/fc.log`](file:///home/rodion/projects/drone-control-center/logs/fc.log), [`logs/inference.log`](file:///home/rodion/projects/drone-control-center/logs/inference.log), [`logs/sensor.log`](file:///home/rodion/projects/drone-control-center/logs/sensor.log)):**
+    - `logs/sensor.log` was **0 bytes** (zero PMW3901 SPI glitches), `FC_DBG` confirmed `sens=179`, `mode=21513`, `nav=[1, 3, 0, 1, ...]` (`NAV ALTHOLD + NAV POSHOLD + SURFACE` active immediately upon Stage 2), `align_board_pitch = 5` + `220 PWM/s` ramp produced a clean `liftoff_thr = 1587 PWM` at `0.068 m` with centered `front_dist: 0.195 -> 0.328 m` (no wall slam).
+    - Exposed a `2.4 s` (`0.58 <-> 0.05 m`) outer-loop vertical limit cycle: `fc_alt` lags `alt` by `~0.25 s` during fast moves, and `throttle_pid` (`Kp=8.0, Kd=0.8`, `0.10 s` lead time, `+160/-120 PWM` bounds) fired `+107 PWM` (`1607`) on liftoff and `-78 PWM` (`1422`) on overshoot (briefly dipping below `0.08 m` and zeroing opflow on troughs).
+
+### Entry 15 — Outer Vertical Loop Damping (`Kp = 4.0`, `Kd = 1.6`) & Tightened Z Clamps (`+80 / -60 PWM`) (2026-12-06)
+- **Files / Config Modified:**
+  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py) (`throttle_pid`: `Kp = 8.0 -> 4.0`, `Kd = 0.8 -> 1.6`; `max_climb_correction = 160.0 -> 80.0`, `max_descent_correction = -120.0 -> -60.0`)
+  - [`tests/test_inference_altitude.py`](file:///home/rodion/projects/drone-control-center/tests/test_inference_altitude.py) (updated `test_climb_and_descent_velocity_bounds` comments & added `test_vertical_lead_braking_prevents_overshoot_before_setpoint`)
+  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) & [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
+- **Adjustments Made:**
+  - Halved `throttle_pid.Kp` (`8.0 -> 4.0`) and doubled `throttle_pid.Kd` (`0.8 -> 1.6`) in [`flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py) to raise derivative lead time from `0.10 s` to `0.40 s`, triggering the anti-reversal `1500 PWM` active brake earlier on fast climbs so iNAV's `~0.25 s` lagged `fc_alt` settles smoothly onto `0.40 m`.
+  - Tightened Stage 2 outer vertical bounds to `+80 / -60 PWM` (`[1440, 1580]`), preventing large climb/dive kicks against `NAV ALTHOLD` (`nav_mc_manual_climb_rate = 60`).
+  - Added `test_vertical_lead_braking_prevents_overshoot_before_setpoint` in [`test_inference_altitude.py`](file:///home/rodion/projects/drone-control-center/tests/test_inference_altitude.py).
+- **Validation Status:** Pending WSL unit test run and tethered props-ON re-test on device.
