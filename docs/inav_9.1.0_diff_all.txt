@@ -1,3 +1,5 @@
+diff all
+
 # version
 # INAV/SPEEDYBEEF405MINI 9.1.0 Jul  8 2026 / 02:13:06 (15317503) 
 # GCC-13.2.1 20231009
@@ -89,8 +91,8 @@ set dynamic_gyro_notch_mode = 3D
 set setpoint_kalman_q = 200
 set gyro_zero_x = -4
 set gyro_zero_y = -6
-set gyro_zero_z = 1
-set ins_gravity_cmss =  974.824
+set gyro_zero_z = 2
+set ins_gravity_cmss =  975.005
 set acc_hardware = ICM42605
 set acczero_y = -8
 set acczero_z = -21
@@ -107,7 +109,7 @@ set receiver_type = MSP
 set blackbox_rate_denom = 2
 set motor_pwm_protocol = MULTISHOT
 set failsafe_procedure = DROP
-set align_board_roll = 15
+set align_board_roll = 10
 set align_board_pitch = 16
 set applied_defaults = 6
 set alt_hold_deadband = 20
@@ -142,7 +144,7 @@ set mc_i_yaw = 82
 set mc_cd_yaw = 100
 set dterm_lpf_hz = 85
 set nav_mc_vel_z_p = 80
-set nav_mc_vel_z_i = 30
+set nav_mc_vel_z_i = 45
 set nav_mc_vel_z_d = 15
 set nav_mc_pos_xy_p = 110
 set nav_mc_vel_xy_p = 95
@@ -219,7 +221,7 @@ mixer_profile 2
 battery_profile 1
 
 set throttle_idle =  15.000
-set nav_mc_hover_thr = 1555
+set nav_mc_hover_thr = 1570
 
 # battery_profile
 battery_profile 2
