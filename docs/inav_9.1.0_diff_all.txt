@@ -87,10 +87,10 @@ set dynamic_gyro_notch_q = 250
 set dynamic_gyro_notch_min_hz = 60
 set dynamic_gyro_notch_mode = 3D
 set setpoint_kalman_q = 200
-set gyro_zero_x = -3
+set gyro_zero_x = -4
 set gyro_zero_y = -6
-set gyro_zero_z = 3
-set ins_gravity_cmss =  974.913
+set gyro_zero_z = 1
+set ins_gravity_cmss =  974.824
 set acc_hardware = ICM42605
 set acczero_y = -8
 set acczero_z = -21
@@ -107,8 +107,8 @@ set receiver_type = MSP
 set blackbox_rate_denom = 2
 set motor_pwm_protocol = MULTISHOT
 set failsafe_procedure = DROP
-set align_board_roll = 9
-set align_board_pitch = 8
+set align_board_roll = 15
+set align_board_pitch = 16
 set applied_defaults = 6
 set alt_hold_deadband = 20
 set airmode_type = THROTTLE_THRESHOLD
@@ -144,10 +144,10 @@ set dterm_lpf_hz = 85
 set nav_mc_vel_z_p = 80
 set nav_mc_vel_z_i = 30
 set nav_mc_vel_z_d = 15
-set nav_mc_pos_xy_p = 90
-set nav_mc_vel_xy_p = 80
-set nav_mc_vel_xy_i = 40
-set nav_mc_vel_xy_d = 45
+set nav_mc_pos_xy_p = 110
+set nav_mc_vel_xy_p = 95
+set nav_mc_vel_xy_i = 60
+set nav_mc_vel_xy_d = 55
 set nav_mc_vel_xy_ff = 0
 set d_boost_min =  1.000
 set d_boost_max =  1.000
@@ -219,7 +219,7 @@ mixer_profile 2
 battery_profile 1
 
 set throttle_idle =  15.000
-set nav_mc_hover_thr = 1565
+set nav_mc_hover_thr = 1555
 
 # battery_profile
 battery_profile 2
@@ -237,4 +237,4 @@ battery_profile 1
 # save configuration
 save
 
-# $X<l$X<l$X<l
+# 
