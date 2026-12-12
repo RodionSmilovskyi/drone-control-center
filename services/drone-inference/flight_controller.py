@@ -38,11 +38,6 @@ class FlightController:
         self.max_yaw_correction = 50.0
         self.xy_airborne_threshold_norm = 0.050 / 3.0
 
-        # Front-wall safety repulsion guard (pulls back when front ToF < 0.18m while airborne)
-        self.front_wall_min_dist_m = 0.18
-        self.front_wall_repulse_gain = 2000.0
-        self.front_wall_max_repulse = 180.0
-
         # 2-stage soft takeoff (ANGLE ramp below 0.06m before engaging NAV ALTHOLD/SURFACE)
         self.takeoff_alt_threshold_m = 0.06
         self.takeoff_start_throttle = 1380.0
@@ -88,7 +83,6 @@ class FlightController:
         high_level_action: np.ndarray,
         current_state: np.ndarray,
         dt: float,
-        front_dist_m: float = None,
     ) -> np.ndarray:
         if np.ndim(current_state) == 0:
             current_alt_norm = float(current_state)
@@ -163,14 +157,6 @@ class FlightController:
                 if (abs(desired_shift_y) <= 1e-6 or abs(err_y) <= self.xy_arrival_tol_norm)
                 else self._apply_deadband_offset(100.0 * pitch_out, self.inav_rp_deadband, self.max_rp_correction)
             )
-            if front_dist_m is not None and 0.01 < front_dist_m < self.front_wall_min_dist_m:
-                penetration = self.front_wall_min_dist_m - float(front_dist_m)
-                repulse_corr = self._apply_deadband_offset(
-                    -self.front_wall_repulse_gain * penetration,
-                    self.inav_rp_deadband,
-                    self.front_wall_max_repulse,
-                )
-                pitch_corr = min(pitch_corr, repulse_corr)
             yaw_corr = float(np.clip(100.0 * yaw_out, -self.max_yaw_correction, self.max_yaw_correction))
         else:
             roll_corr = 0.0

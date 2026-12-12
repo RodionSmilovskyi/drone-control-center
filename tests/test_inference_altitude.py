@@ -240,28 +240,20 @@ class TestInferenceAltitude(unittest.TestCase):
         rc_over = handle_ai(obs_over, self.fc, dt=0.08, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
         self.assertLess(rc_over[2], 1480)
 
-    def test_front_wall_repulsion_guard(self):
-        # Clear front distance (0.20m >= 0.18m) -> neutral 1500 pitch
+    def test_stationary_hover_holds_neutral_pitch_near_front_wall(self):
+        # Stationary hover (desired_shift_x/y == 0) holds Roll/Pitch at 1500 PWM even near a front wall,
+        # delegating all 4-direction position hold symmetrically to iNAV NAV POSHOLD.
         self.fc.reset()
         self.fc.airborne = True
-        obs_clear = np.array([0.4, 0.20, 0.0, 0.0, 0.0, 0.0, 400.0, 0.0, 0.0], dtype=np.float64)
-        rc_clear = handle_ai(obs_clear, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
-        self.assertEqual(rc_clear[1], 1500)
-
-        # Near front wall (0.11m < 0.18m) during stationary hover -> strong backward pitch (> max_rp_correction)
         obs_near = np.array([0.4, 0.11, 0.0, 0.0, 0.0, 0.0, 401.0, 0.0, 0.0], dtype=np.float64)
-        rc_near_stat = handle_ai(obs_near, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
-        self.assertLess(rc_near_stat[1], 1500 - int(self.fc.max_rp_correction))
-        self.assertEqual(rc_near_stat[1], 1350)
+        rc_stat = handle_ai(obs_near, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertEqual(rc_stat[0], 1500)
+        self.assertEqual(rc_stat[1], 1500)
 
-        # Near front wall even when desired_shift_y=+0.5 commands forward -> repulsion overrides to backward pitch
-        rc_near_fwd = handle_ai(obs_near, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.5)
-        self.assertEqual(rc_near_fwd[1], 1350)
-
-        # Very close front wall (0.05m) clamps cleanly to 1500 - front_wall_max_repulse (1320)
-        obs_very_close = np.array([0.4, 0.05, 0.0, 0.0, 0.0, 0.0, 401.5, 0.0, 0.0], dtype=np.float64)
-        rc_very_close = handle_ai(obs_very_close, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
-        self.assertEqual(rc_very_close[1], 1500 - int(self.fc.front_wall_max_repulse))
+        # Non-zero forward shift still commands normal forward pitch without a front-wall override
+        handle_ai(obs_near, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.5)
+        rc_fwd = handle_ai(obs_near, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.5)
+        self.assertGreater(rc_fwd[1], 1500 + int(self.fc.inav_rp_deadband))
 
         # Invalid/uninitialized front ToF (0.0m <= 0.01m) -> guard inactive
         obs_invalid = np.array([0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 402.0, 0.0, 0.0], dtype=np.float64)

@@ -104,7 +104,6 @@ def handle_ai(
         high_level_action,
         current_state,
         dt=dt,
-        front_dist_m=float(obs[1]),
     )
 
     # reorder to [roll, pitch, throttle, yaw, aux1, aux2]
