@@ -16,7 +16,7 @@ The **Drone Control Center** runs on a **Raspberry Pi Zero 2 W** (512 MB RAM, `D
 
 1. **`drone-sensors`** ([`sensor_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py), [`sensor.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor.py)):
    - Polls hardware on two isolated background threads so SPI optical-flow timeouts never stall I2C altitude reads:
-     - `_poll_tof_loop` (I2C): Downward VL53L1X (`0x30`, GPIO 17 `XSHUT`) and forward VL53L1X (`0x31`, GPIO 27 `XSHUT`).
+     - `_poll_tof_loop` (I2C): Downward VL53L1X (`0x30`, GPIO 17 `XSHUT`) and forward VL53L1X (`0x31`, GPIO 27 `XSHUT`), configured with `distance_mode = 2`, `timing_budget = 33 ms`, and `SYSTEM__INTERMEASUREMENT_PERIOD (0x006C) = 35 ms` (~28.6 Hz) with low-pass filtering ($\alpha = 0.75$ down, $\alpha = 0.5$ front).
      - `_poll_flow_loop` (SPI): PMW3901 optical flow (`CS GPIO 8`, SPI clock set to `spi_dev.max_speed_hz = 500000` for EMI immunity), rejecting SPI burst spikes exceeding `MAX_FLOW_STEP_PX = 120`, accumulating raw pixel deltas (`raw_dx`, `raw_dy`) under a lock only when `altitude >= 0.045 m` (`GROUND_ALT_THRESHOLD`, zeroed below threshold to suppress floor glare) and resetting them atomically on each 30 Hz `read()`.
    - Writes a **9-element `float64` (72-byte)** array to POSIX Shared Memory (`drone_sensor_data`):
      `[altitude, front_distance, shift_x, shift_y, vel_x, vel_y, timestamp, raw_flow_dx, raw_flow_dy]`.
@@ -27,13 +27,13 @@ The **Drone Control Center** runs on a **Raspberry Pi Zero 2 W** (512 MB RAM, `D
      - `MSP2_SENSOR_RANGEFINDER` (`0x1F01`, `<Bi`): `quality = 255`, `distance_mm` when `altitude_m > 0.005 m` (else `quality = 0, -1`).
      - `MSP2_SENSOR_OPTICALFLOW` (`0x1F02`, `<Bii`): `quality = 255`, rounded `raw_dx`, `raw_dy` when `altitude_m >= 0.08 m` (`MIN_OPFLOW_ALTITUDE_M`) and `abs(raw_dx/dy) <= 200` (`MAX_OPFLOW_DELTA_PX`), or `(255, 0, 0)` below `0.08 m` or on SPI glitches to suppress floor glare and spikes while keeping `OPFLOW = OK` for arming.
      - `MSP2_SENSOR_BARO` (`0x1F05`, `<BIfh`): `instance = 0`, monotonic `timeMs`, standard ISA pressure in Pascals computed from VL53L1X `altitude_m` via `altitude_to_pressure_pa()`, and `temp = 2500` (25.00 °C).
-   - While armed (`aux1 > 1500`), logs `MSP_NAV_STATUS`, `MSP_DEBUG`, and `MSP_ATTITUDE` at 5 Hz (`FC_DBG: nav=... | dbg=... | att=... | aux2=... | alt=... | age=...s`) into `logs/fc.log`.
+   - Includes a startup MSPv2 BARO health probe + single-shot disarmed `MSP_REBOOT` recovery if iNAV latches `BARO` `HARDWARE_FAILURE` (`sens=32945`) across a `drone-fc` service restart. While armed (`aux1 > 1500`), logs `MSP_NAV_STATUS`, `MSP_DEBUG`, `MSP_ATTITUDE`, `MSP_STATUS_EX`, and `MSP_ALTITUDE` at 5 Hz (`FC_DBG: nav=... | dbg=... | att=... | sens=... | mode=... | fc_alt=... | aux2=... | alt=... | age=...s`) into `logs/fc.log`.
 
 3. **`drone-inference`** ([`inference.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py), [`flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py)):
    - Runs at 100 Hz over ZMQ `tcp://127.0.0.1:5555` / `5556` using the 6-channel iNAV AUX convention `[roll, pitch, throttle, yaw, aux1, aux2]`:
      - **`disarmed`**: `[1500, 1500, 900, 1500, 1000, 1000]` (`AUX1=1000` Disarmed, `AUX2=1000` Nav Off) and resets `FlightController`.
      - **`armed`**: `[1500, 1500, 900, 1500, 1800, 1000]` (`AUX1=1800` Armed + `ANGLE`, `AUX2=1000` Nav Off so `NAV ALTHOLD`/`POSHOLD` do not fight ground idle; `rc_throttle=900` satisfies `min_check` while `throttle_idle=15` spins motors smoothly at `1150 PWM`).
-     - **`ai` Stage 1 — Soft `ANGLE` Liftoff (`alt < 0.06 m`, `!airborne`)**: Latches `ref_alt_norm`, holds `AUX2=1000` and Roll/Pitch/Yaw at `1500 PWM`, and ramps throttle from `1380 PWM` at `300 PWM/s` up to `1660 PWM` while pre-seeding `throttle_pid`'s derivative tracker for a bump-free Stage 2 handoff (`[1500, 1500, 900, 1500, 1800, 1000]` if `desired_shift_z <= 0.0`). Prevents ground integrator windup inside iNAV `NAV ALTHOLD`/`SURFACE`.
+     - **`ai` Stage 1 — Soft `ANGLE` Liftoff (`alt < 0.06 m`, `!airborne`)**: Latches `ref_alt_norm`, holds `AUX2=1000` and Roll/Pitch/Yaw at `1500 PWM`, and ramps throttle from `1380 PWM` at `220 PWM/s` up to `1660 PWM` while pre-seeding `throttle_pid`'s derivative tracker for a bump-free Stage 2 handoff (`[1500, 1500, 900, 1500, 1800, 1000]` if `desired_shift_z <= 0.0`). Prevents ground integrator windup inside iNAV `NAV ALTHOLD`/`SURFACE`.
      - **`ai` Stage 2 — Airborne Velocity Handoff (`alt >= 0.06 m`)**: Latches `airborne = True`, logs empirical `liftoff_thr`, switches to `AUX2=1800` (`NAV ALTHOLD + NAV POSHOLD + SURFACE`), and delegates to [`FlightController.compute_rc_commands()`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py). Normalized 3D shifts (`desired_shift_z` over `MAX_ALTITUDE = 3.0 m`, default `+0.1333` $\approx +0.40\text{ m}$; `desired_shift_x/y` over `MAX_XY_SHIFT = 1.0 m`) are mapped into **velocity stick commands** centered around `1500 PWM` (`0 m/s` active hold).
 
 ---
@@ -44,20 +44,20 @@ The **Drone Control Center** runs on a **Raspberry Pi Zero 2 W** (512 MB RAM, `D
 
 | Component / Axis | Attribute | Gains / Parameters | Neutral (`0 m/s`) | Deadband Offset | Arrival Tolerance | Command Bounds (PWM) |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
-| **Vertical (Z)** | `throttle_pid` | `Kp=8.0, Ki=0.0, Kd=0.8, d_alpha=0.4` | `1500` | `inav_thr_deadband = 20.0` | `±4 cm` & `<= 9 cm/s` (plus anti-reversal clamp) | `[-120, +160]` (`[1380, 1660]`, hard `[1350, 1700]`) |
-| **Roll (X)** | `roll_pid` | `Kp=1.0, Ki=0.0, Kd=0.25, d_alpha=0.4` | `1500` | `inav_rp_deadband = 10.0` | `desired_shift_x == 0` or `0.030` (`3 cm`) | `±80` (`[1420, 1580]`), `1500` below `0.050 m` & stationary |
-| **Pitch (Y)** | `pitch_pid` | `Kp=1.0, Ki=0.0, Kd=0.25, d_alpha=0.4` | `1500` | `inav_rp_deadband = 10.0` | `desired_shift_y == 0` or `0.030` (`3 cm`) | `±80` (`[1420, 1580]`), `1500` below `0.050 m` & stationary |
+| **Vertical (Z)** | `throttle_pid` | `Kp=5.5, Ki=0.0, Kd=1.6, d_alpha=0.4` | `1500` | `inav_thr_deadband = 20.0` | `±4 cm` unconditional (plus anti-reversal clamp outside band) | `[-60, +120]` (`[1440, 1620]`, hard `[1350, 1700]`) |
+| **Roll (X)** | `roll_pid` | `Kp=4.0, Ki=0.0, Kd=0.8, d_alpha=0.4` | `1500` | `inav_rp_deadband = 10.0` | `desired_shift_x == 0` or `0.030` (`3 cm`) + anti-reversal | `±150` (`[1350, 1650]`), `1500` below `0.050 m` & stationary (re-anchors `ref_shift_x`) |
+| **Pitch (Y)** | `pitch_pid` | `Kp=4.0, Ki=0.0, Kd=0.8, d_alpha=0.4` | `1500` | `inav_rp_deadband = 10.0` | `desired_shift_y == 0` or `0.030` (`3 cm`) + anti-reversal | `±150` (`[1350, 1650]`), `1500` below `0.050 m` & stationary (re-anchors `ref_shift_y`) |
 | **Yaw** | `yaw_pid` | `Kp=0.5, Ki=0.0, Kd=0.1` | `1500` | `—` | `—` | `±50` (`[1450, 1550]`) |
-| **Stage 1 Liftoff** | Soft takeoff | `takeoff_alt_threshold_m = 0.06`, `ramp = 300 PWM/s` | `—` | `—` | `—` | `1380 -> 1660 PWM` (`AUX2=1000`) |
+| **Stage 1 Liftoff** | Soft takeoff | `takeoff_alt_threshold_m = 0.06`, `ramp = 220 PWM/s` | `—` | `—` | `—` | `1380 -> 1660 PWM` (`AUX2=1000`) |
 
 ### 2.2 Current iNAV 9.1.0 CLI Settings on `SPEEDYBEEF405MINI`
 
 > [!NOTE]
-> [`docs/inav_9.1.0_diff_all.txt`](file:///home/rodion/projects/drone-control-center/docs/inav_9.1.0_diff_all.txt) still holds the pre-Baro/pre-Surface baseline (`baro_hardware = DPS310`, `aux 0..3`). Once Gate 4 passes, re-run `diff all` and update [`docs/inav_9.1.0_diff_all.txt`](file:///home/rodion/projects/drone-control-center/docs/inav_9.1.0_diff_all.txt).
+> [`docs/inav_9.1.0_diff_all.txt`](file:///home/rodion/projects/drone-control-center/docs/inav_9.1.0_diff_all.txt) holds the **hardware-verified Gate 4 hover baseline** (`2026-12-12`, 73.2 s autonomous hover). Note: `control_profile 1` currently has `ez_enabled = ON` / `rc_expo = 80` (inactive at neutral `1500 PWM` during stationary hover; set `ez_enabled = OFF` and `rc_expo = 0` before active non-zero X/Y shift testing).
 
-- **Receiver & Sensors:** `receiver_type = MSP`, `map = AETR`, `align_board_roll = 9`, `align_board_pitch = 15`, `rangefinder_hardware = MSP`, `opflow_hardware = MSP`, `align_opflow = CW270`, `opflow_scale = 10.500`, `baro_hardware = MSP`, `inav_reset_altitude = EACH_ARM`, `inav_w_z_baro_p = 1.5`, `inav_w_z_baro_v = 1.5`, `inav_max_surface_altitude = 200`, `inav_w_z_surface_p = 3.500`, `inav_w_z_surface_v = 6.100`, `inav_allow_dead_reckoning = ON`, `inav_w_xy_flow_p = 2.0`, `inav_w_xy_flow_v = 4.0`, `debug_mode = FLOW`.
+- **Receiver & Sensors:** `receiver_type = MSP`, `map = AETR`, `align_board_roll = 10`, `align_board_pitch = 16`, `rangefinder_hardware = MSP`, `opflow_hardware = MSP`, `align_opflow = CW270`, `opflow_scale = 10.500`, `baro_hardware = MSP`, `inav_reset_altitude = EACH_ARM`, `inav_w_z_baro_p = 1.5`, `inav_w_z_baro_v = 1.5`, `inav_max_surface_altitude = 200`, `inav_w_z_surface_p = 3.500`, `inav_w_z_surface_v = 6.100`, `inav_allow_dead_reckoning = ON`, `inav_w_xy_flow_p = 2.0`, `inav_w_xy_flow_v = 4.0`, `debug_mode = FLOW`.
 - **Motors, Idle & Battery Compensation:** `motor_pwm_protocol = MULTISHOT`, `motorstop_on_low = OFF`, `throttle_idle = 15`, `feature THR_VBAT_COMP`, `thr_comp_weight = 1.000`, `vbat_max_cell_voltage = 420`.
-- **Navigation, Vertical & Horizontal Loops:** `nav_mc_althold_throttle = MID_STICK`, `nav_mc_hover_thr = 1535`, `alt_hold_deadband = 20`, `pos_hold_deadband = 10`, `nav_mc_auto_climb_rate = 40`, `nav_mc_manual_climb_rate = 60`, `nav_mc_pos_z_p = 50`, `nav_mc_vel_z_p = 80`, `nav_mc_vel_z_i = 30`, `nav_mc_vel_z_d = 15`, `nav_manual_speed = 50`, `nav_auto_speed = 50`, `nav_mc_bank_angle = 15`, `nav_mc_pos_xy_p = 65`, `nav_mc_vel_xy_p = 55`, `nav_mc_vel_xy_i = 25`, `nav_mc_vel_xy_d = 15`, `nav_mc_vel_xy_ff = 0`.
+- **Navigation, Vertical & Horizontal Loops:** `nav_mc_althold_throttle = MID_STICK`, `nav_mc_hover_thr = 1555`, `nav_user_control_mode = CRUISE`, `alt_hold_deadband = 20`, `pos_hold_deadband = 10`, `nav_mc_auto_climb_rate = 40`, `nav_mc_manual_climb_rate = 60`, `nav_mc_pos_z_p = 50`, `nav_mc_vel_z_p = 110`, `nav_mc_vel_z_i = 15`, `nav_mc_vel_z_d = 30`, `nav_manual_speed = 50`, `nav_auto_speed = 50`, `nav_mc_bank_angle = 15`, `nav_mc_pos_xy_p = 110`, `nav_mc_vel_xy_p = 95`, `nav_mc_vel_xy_i = 60`, `nav_mc_vel_xy_d = 55`, `nav_mc_vel_xy_ff = 0`.
 - **Modes & GPS-less Arming Bypass:**
   - `aux 0 0 0 1700 2100` (`ARM` on `AUX1`)
   - `aux 1 1 0 1700 2100` (`ANGLE` on `AUX1`)
@@ -106,7 +106,7 @@ The **Drone Control Center** runs on a **Raspberry Pi Zero 2 W** (512 MB RAM, `D
 ## 4. Step-by-Step iNAV Testing Procedure (Raspberry Pi Zero 2 W)
 
 ### Phase 1: Automated Unit Tests
-Run the full unit test suite (currently 16 tests across baro/opflow MSP, altitude/shift inference, shared memory, and dashboard sensors):
+Run the full unit test suite (currently 32 tests across baro/opflow MSP, VL53L1X timing, altitude/shift inference, shared memory, and dashboard sensors):
 ```bash
 python3 -m unittest discover -s tests -v
 ```
@@ -444,4 +444,58 @@ When reading [`logs/inference.log`](file:///home/rodion/projects/drone-control-c
 - **Adjustments Made:**
   - Removed the front-ToF-only repulsion guard from [`flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py) and [`inference.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py) so stationary hover holds `RC[0]=1500, RC[1]=1500` cleanly and delegates all 4-direction position hold symmetrically to iNAV's `NAV POSHOLD`.
   - Documented the symmetric `NAV POSHOLD` CLI tighten-up (`pos_xy_p: 65 -> 90`, `vel_xy_p: 55 -> 80`, `vel_xy_i: 25 -> 40`, `vel_xy_d: 15 -> 45`, `vel_xy_ff = 0`) now that `500 kHz` SPI optical flow and `~30 Hz` ToF provide clean, low-lag feedback.
-- **Validation Status:** Pending local unit test run and on-device Raspberry Pi verification (`nav_mc_*` CLI save, `drone-inference` restart, `python3 -m unittest discover -s tests -v`, and tethered props-ON hover test on a charged battery).
+- **Validation Status:** **32/32 local unit tests passed.** Verified on-device in the `2026-12-12 13:52` props-ON flight with `90/80/40/45` (`align_board_roll = 9`, `align_board_pitch = 8`): Python held pure `RC[0]=1500, RC[1]=1500` throughout with zero oscillation, confirming clean symmetric `NAV POSHOLD` behavior and exposing the hover CG attitude offset (`att ≈ [-0.6°, -1.5°]`) addressed in Entry 20.
+
+### Entry 20 — Symmetric 4-Direction `NAV POSHOLD`, Board Trim (`10 / 16`) & Z-Loop Damping (`110 / 15 / 30`, `hover_thr = 1555`) — Gate 4 Passed (2026-12-12)
+- **Files / Config Modified:**
+  - [`docs/inav_9.1.0_diff_all.txt`](file:///home/rodion/projects/drone-control-center/docs/inav_9.1.0_diff_all.txt) (fresh hardware-verified `diff all` snapshot from `SPEEDYBEEF405MINI`, iNAV 9.1.0)
+  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) & [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
+  - Final iNAV CLI settings (`SPEEDYBEEF405MINI`): `align_board_roll = 10`, `align_board_pitch = 16`, `nav_mc_pos_xy_p = 110`, `nav_mc_vel_xy_p = 95`, `nav_mc_vel_xy_i = 60`, `nav_mc_vel_xy_d = 55`, `nav_mc_vel_xy_ff = 0`, `nav_mc_vel_z_p = 110`, `nav_mc_vel_z_i = 15`, `nav_mc_vel_z_d = 30`, `nav_mc_hover_thr = 1555`
+- **Iterative `2026-12-12` Flight Progression:**
+  1. `13:52` (`pos_xy=90, vel_xy=80/40/45, align=9/8`): Zero horizontal oscillation; exposed steady hover CG tilt (`att ≈ [-0.6°, -1.5°]`).
+  2. `14:00` (`pos_xy=110, vel_xy=95/60/55, align=15/16, hover_thr=1555`): 15 s free hover completely clear of enclosure walls (`front_dist = 0.58–0.64 m`), pitch centered (`-0.2°`), slight leftward takeoff shift (`align_board_roll = 15` overshot `+0.5°`), and gentle `±5 cm` (`0.27–0.38 m`) vertical breathing.
+  3. `14:23` (Invalid test): Latched `BARO` `HARDWARE_FAILURE` (`sens=32945`, `mode=9`, `nav=[0, 0, ...]`, `fc_alt=1.02`) after saving CLI changes prevented `NAV ALTHOLD`/`POSHOLD` from engaging; cleared via `sudo systemctl restart drone-fc` (startup `MSP_REBOOT` + MSPv2 probe confirmed `sens=179`).
+  4. `14:26` (`align=10/16, hover_thr=1570, vel_z_i=45`): `align_board_roll = 10` completely eliminated the leftward takeoff shift (`dbg[2..3] = [-4..-5, -2..-4]`), zero wall contact, zero SPI glitches. A/B comparison proved `nav_mc_vel_z_i = 45` enlarged the `3.2 s` Z limit-cycle wave (`0.18–0.44 m` even while Python held `RC[2] = 1500`).
+  5. `15:16` (`vel_z=110/15/30, hover_thr=1570`): 34 s bounce-free hover (`0.315–0.410 m`, locking onto `0.400–0.412 m` on pure `RC=[1500, 1500, 1500, 1500]`), `dbg[2..3]` within `[-2..+2, -1..-7]` ending `[0, -2]`, `1 mm` landing drift (`front_dist: 0.180 -> 0.181 m`), `0`-byte `sensor.log`. Only remaining artifact was a single fresh-battery initial climb hop to `0.678 m` (`liftoff_thr = 1543 PWM` vs `hover_thr = 1570`).
+- **Final Gate 4 Verification Flight (`2026-12-12 15:44:08–15:45:22`, `hover_thr = 1555`, fresh battery — [`logs/fc.log`](file:///home/rodion/projects/drone-control-center/logs/fc.log), [`logs/inference.log`](file:///home/rodion/projects/drone-control-center/logs/inference.log), [`logs/sensor.log`](file:///home/rodion/projects/drone-control-center/logs/sensor.log)):**
+  - **73.2 s airborne (`2,175` inference frames):** Soft takeoff completed at `alt = 0.064 m`, `liftoff_thr = 1550 PWM`.
+  - **Initial climb & vertical lock:** Peaked cleanly at `0.471 m` (`fc_alt = 0.45 m`, `+6 cm` gentle crest above the `0.41 m` target), eliminating the `0.678 m` hop. Steady altitude (`t >= 3 s`) held `0.271–0.460 m` (mean `0.362 m`, std `3.9 cm`), converging smoothly onto `0.408 m` mean with `87–99%` of frames at pure `RC[2] = 1500 PWM` over `t = 50–73 s` and zero bouncing.
+  - **Symmetric 4-direction XY lock:** `RC[0] = 1500, RC[1] = 1500` on 100% of frames; `dbg[2..3]` (`flowCoord`) stayed locked inside `[-4..+2, -5..0]` ending at `[-3, 0]`; `front_dist` stayed clear in `0.67–1.79 m`; takeoff-to-landing drift was `0 mm` (`front_dist: 0.180 m -> 0.180 m`).
+  - **Health & attitude:** Mean hover attitude `roll = +0.18°`, `pitch = -0.66°`; `sens = 179`, `mode = 21513`, `age <= 0.04 s` across 100% of samples; `logs/sensor.log` = **0 bytes**.
+- **Validation Status:** **Gate 4 PASSED.** Fresh `diff all` archived in [`docs/inav_9.1.0_diff_all.txt`](file:///home/rodion/projects/drone-control-center/docs/inav_9.1.0_diff_all.txt). Next milestone: active 3D shift testing (`w`/`s` Z shifts and X/Y shifts after setting `ez_enabled = OFF` and `rc_expo = 0` in `control_profile 1`).
+
+### Entry 21 — Stage 1 Preparation: Active 3D Shift Controls (`i/k/j/l/c`), Stationary XY Re-Anchoring, XY Anti-Reversal & `CRUISE` Gain Scaling (2026-12-26)
+- **Files / Config Modified:**
+  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py) (`roll_pid`/`pitch_pid` `Kp=4.0, Kd=0.8`, `max_rp_correction=150.0`, continuous stationary XY `ref_shift_x_norm`/`ref_shift_y_norm` re-anchoring, horizontal anti-reversal braking guard)
+  - [`services/drone-inference/inference.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py) (explicit `zmq.NOBLOCK` on `rc_pub.send_pyobj`, meter-annotated `shift_x`/`shift_y` log lines)
+  - [`dashboard.py`](file:///home/rodion/projects/drone-control-center/dashboard.py) (`apply_key_command()` with `i/k/j/l` `±5 cm` X/Y shift, `c` Hold XY, `d` XY reset, `tty`/`termios` Windows-safe import guard, `zmq.NOBLOCK` on `pub_socket`, updated legend)
+  - [`tests/test_inference_altitude.py`](file:///home/rodion/projects/drone-control-center/tests/test_inference_altitude.py) & [`tests/test_dashboard_controls.py`](file:///home/rodion/projects/drone-control-center/tests/test_dashboard_controls.py)
+  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) & [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
+  - Pending iNAV CLI prerequisite (`control_profile 1`, props OFF): `set ez_enabled = OFF`, `set rc_expo = 0`, `save`
+- **Reasoning & Gate 4 Log Evidence:**
+  - In the 73.2 s Gate 4 flight (`2026-12-12 15:44:08`), un-gyro-compensated optical flow in `sensor_real.py` accumulated `sx = -0.093 m` (`min -0.199 m`) and `sy = +0.055 m` (`max +0.153 m`) while physical drift was `0 mm` (`front_dist: 0.180 -> 0.180 m`). Latching `ref_shift_x/y` once at takeoff would have caused a `+5 cm` shift command to move in the wrong direction to "return" to `0.0`. Re-anchoring `ref_shift_x_norm`/`ref_shift_y_norm` continuously whenever `desired_shift == 0` ensures any active X/Y shift is relative to the drone's current `NAV POSHOLD` position.
+  - Scaled `roll_pid`/`pitch_pid` to `Kp=4.0, Kd=0.8` with `max_rp_correction=150.0` (`[1350, 1650]`, `~14.3 cm/s` max in iNAV `CRUISE` `nav_manual_speed = 50`) and added horizontal anti-reversal braking (`1500 PWM`) so `5–10 cm` shift taps produce responsive, damped motion without deadband-reversal kicks.
+- **Validation Status:** Local unit tests passed; awaiting on-device Raspberry Pi Zero 2 W Stage 1 verification (`ez_enabled = OFF`, `rc_expo = 0`, props-OFF sign check, and tethered Stage 1A/1B flights).
+
+---
+
+## 7. Deferred Backlog & Next Major Stages
+
+### Deferred Follow-Ups (Post-Gate 4 Polish)
+
+- [ ] **Active 3D Shift Testing (`Z` and `X/Y`):**
+  - Test live `w` (`+5 cm`) / `s` (`-5 cm`) altitude shifts via [`dashboard.py`](file:///home/rodion/projects/drone-control-center/dashboard.py) during `NAV ALTHOLD + NAV POSHOLD` hover.
+  - Test non-zero `X` / `Y` shift & velocity commands in `FlightController`.
+  - *Prerequisite in iNAV CLI (`control_profile 1`):* Run `set ez_enabled = OFF`, `set rc_expo = 0`, `save` so `rc_expo = 80` does not dampen small Roll/Pitch stick deflections.
+- [ ] **Disarmed Runtime BARO `HARDWARE_FAILURE` Watchdog ([`fc.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc.py) & [`fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py)):**
+  - Periodically inspect `activeSensors` (`sens = 32945`) while disarmed (`aux1 <= 1500`) and automatically trigger single-shot `MSP_REBOOT` + MSPv2 re-probe recovery if the FC reboots or saves CLI changes while `drone-fc` is already running (avoiding manual `sudo systemctl restart drone-fc`).
+
+### Next Major Stages
+
+1. **Checkpoint & Merge (`inav-migration` -> `main`):** Merge the hardware-verified iNAV 9.1.0 stationary hover baseline ([`docs/inav_9.1.0_diff_all.txt`](file:///home/rodion/projects/drone-control-center/docs/inav_9.1.0_diff_all.txt)) into `main` so autonomy development starts from a verified checkpoint.
+2. **Stage 1 — Active 3D Velocity & Shift Maneuvering:** Validate clean setpoint tracking, deceleration, and symmetric 4-direction braking across `Z` (`w`/`s`) and `X/Y` shifts under `CRUISE` mode before handing stick authority to a learned policy.
+3. **Stage 2 — Neural Network / TFLite Policy Integration ([`docs/inav_migration_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/inav_migration_handoff.md) Phase 4 & `rl-ai` Sim-to-Real Sync):**
+   - Align `rl-ai` training observation/action spaces with the iNAV velocity-control interface — choosing between **Mode A** (high-level 3D shift outputs routed through `FlightController`) and **Mode B** (direct bounded velocity outputs `[vx, vy, vz, yaw_rate]` around `1500 PWM` sent directly to iNAV `NAV ALTHOLD + NAV POSHOLD`).
+   - Integrate `tflite_runtime.interpreter.Interpreter` ([`models/master-model.tflite`](file:///home/rodion/projects/drone-control-center/models/master-model.tflite)) in [`inference.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py) with one-time startup tensor allocation (within the 512 MB RAM budget), indoor safety clamps, and a dashboard switch between stationary hover and neural policy control.
+4. **Stage 3 — Operational Hardening & Free-Flight Safety:**
+   - Controlled auto-landing descent ramp (instead of disarming mid-air from `0.40 m`), live battery voltage telemetry (`MSP_ANALOG`) + low-battery auto-land warning/trigger in [`dashboard.py`](file:///home/rodion/projects/drone-control-center/dashboard.py), and the deferred disarmed BARO watchdog.

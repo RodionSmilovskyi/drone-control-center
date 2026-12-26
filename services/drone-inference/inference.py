@@ -228,12 +228,12 @@ def main():
                                 new_sx = float(np.clip(float(payload["shift_x"]), -1.0, 1.0))
                                 if new_sx != desired_shift_x:
                                     desired_shift_x = new_sx
-                                    logger.info(f"Desired shift_x changed to: {desired_shift_x:+.3f}")
+                                    logger.info(f"Desired shift_x changed to: {desired_shift_x:+.3f} ({desired_shift_x * MAX_XY_SHIFT:+.2f}m)")
                             if "shift_y" in payload:
                                 new_sy = float(np.clip(float(payload["shift_y"]), -1.0, 1.0))
                                 if new_sy != desired_shift_y:
                                     desired_shift_y = new_sy
-                                    logger.info(f"Desired shift_y changed to: {desired_shift_y:+.3f}")
+                                    logger.info(f"Desired shift_y changed to: {desired_shift_y:+.3f} ({desired_shift_y * MAX_XY_SHIFT:+.2f}m)")
                         except Exception as je:
                             logger.warning(f"Failed to parse JSON mode msg '{msg}': {je}")
                     else:
@@ -297,7 +297,10 @@ def main():
                     logger.info(f"OBS: {obs.tolist()} | RC: {rc_commands}")
 
                 # 5. Publish RC commands
-            rc_pub.send_pyobj(rc_commands)
+            try:
+                rc_pub.send_pyobj(rc_commands, flags=zmq.NOBLOCK)
+            except zmq.Again:
+                pass
 
             time.sleep(0.01)  # Poll at 100Hz
     except Exception as e:

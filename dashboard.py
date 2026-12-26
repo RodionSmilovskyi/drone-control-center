@@ -5,8 +5,12 @@ import subprocess
 import signal
 import sys
 import select
-import tty
-import termios
+try:
+    import tty
+    import termios
+except ImportError:
+    tty = None
+    termios = None
 import threading
 import zmq
 import json
@@ -22,7 +26,9 @@ from core.shared_memory_manager import SharedMemoryManager
 shutting_down = False
 current_mode = "disarmed"
 MAX_ALTITUDE = 3.0
+MAX_XY_SHIFT = 1.0
 SHIFT_Z_STEP = round(0.05 / MAX_ALTITUDE, 3)  # ~0.017 (+5cm per step)
+SHIFT_XY_STEP = round(0.05 / MAX_XY_SHIFT, 3)  # 0.05 (+5cm per step)
 desired_shift_z = round(0.4 / MAX_ALTITUDE, 3)  # +0.133 (+0.40m default vertical shift)
 desired_shift_x = 0.0
 desired_shift_y = 0.0
@@ -36,7 +42,10 @@ def publish_mode_cmd(pub_socket):
         "shift_x": round(desired_shift_x, 3),
         "shift_y": round(desired_shift_y, 3),
     })
-    pub_socket.send_string(payload)
+    try:
+        pub_socket.send_string(payload, flags=zmq.NOBLOCK)
+    except zmq.Again:
+        pass
 
 def signal_handler(sig, frame):
     global shutting_down
@@ -115,10 +124,11 @@ def get_mode_panel(
     
     mode_text = Text(f"{mode.upper()}", style=f"{color} underline")
     shift_z_text = Text(f"\nShift Z: {shift_z:+.3f} ({shift_z * MAX_ALTITUDE:+.2f}m)", style="bold cyan")
-    shift_xy_text = Text(f"\nShift X/Y: {shift_x:+.2f}, {shift_y:+.2f}", style="cyan")
+    shift_xy_text = Text(f"\nShift X/Y: {shift_x * MAX_XY_SHIFT:+.2f}m, {shift_y * MAX_XY_SHIFT:+.2f}m", style="cyan")
     rc_summary = Text(f"\nRC: {rc_commands[:4]}", style="dim")
+    keys_legend = Text("\n[a]Arm [d]Disarm [x]AI [q]Quit\n[w/s]Z±5cm [i/k/j/l]XY±5cm [c]HoldXY", style="dim")
     
-    content = Text.assemble("\n", mode_text, "\n", shift_z_text, shift_xy_text, "\n", rc_summary)
+    content = Text.assemble("\n", mode_text, "\n", shift_z_text, shift_xy_text, "\n", rc_summary, "\n", keys_legend)
     
     return Panel(content, title="[bold]System Status[/bold]", border_style=color.split()[-1], title_align="center")
 
@@ -173,6 +183,61 @@ def generate_dashboard(
         expand=True
     )
 
+def apply_key_command(
+    char: str,
+    mode: str,
+    shift_z: float,
+    shift_x: float,
+    shift_y: float,
+):
+    """Pure state transition for dashboard keyboard commands."""
+    char_lower = char.lower()
+    new_mode = mode
+    new_shift_z = shift_z
+    new_shift_x = shift_x
+    new_shift_y = shift_y
+    should_publish = False
+    should_quit = False
+
+    if char_lower == 'a':
+        new_mode = "armed"
+        should_publish = (new_mode != mode)
+    elif char_lower == 'd':
+        new_mode = "disarmed"
+        new_shift_x = 0.0
+        new_shift_y = 0.0
+        should_publish = (new_mode != mode) or (shift_x != 0.0) or (shift_y != 0.0)
+    elif char_lower == 'x':
+        new_mode = "ai"
+        should_publish = (new_mode != mode)
+    elif char_lower == 'w':
+        new_shift_z = min(1.0, round(shift_z + SHIFT_Z_STEP, 3))
+        should_publish = True
+    elif char_lower == 's':
+        new_shift_z = max(-1.0, round(shift_z - SHIFT_Z_STEP, 3))
+        should_publish = True
+    elif char_lower == 'i':
+        new_shift_y = min(1.0, round(shift_y + SHIFT_XY_STEP, 3))
+        should_publish = True
+    elif char_lower == 'k':
+        new_shift_y = max(-1.0, round(shift_y - SHIFT_XY_STEP, 3))
+        should_publish = True
+    elif char_lower == 'l':
+        new_shift_x = min(1.0, round(shift_x + SHIFT_XY_STEP, 3))
+        should_publish = True
+    elif char_lower == 'j':
+        new_shift_x = max(-1.0, round(shift_x - SHIFT_XY_STEP, 3))
+        should_publish = True
+    elif char_lower == 'c':
+        new_shift_x = 0.0
+        new_shift_y = 0.0
+        should_publish = True
+    elif char_lower == 'q':
+        should_quit = True
+
+    return new_mode, new_shift_z, new_shift_x, new_shift_y, should_publish, should_quit
+
+
 def keyboard_listener(pub_socket):
     """Background thread to handle keyboard input."""
     global current_mode, desired_shift_z, desired_shift_x, desired_shift_y, shutting_down
@@ -182,32 +247,20 @@ def keyboard_listener(pub_socket):
             char = sys.stdin.read(1)
             if not char:
                 break
-            
-            new_mode = None
-            char_lower = char.lower()
-            if char_lower == 'a':
-                new_mode = "armed"
-            elif char_lower == 'd':
-                new_mode = "disarmed"
-            elif char_lower == 'x':
-                new_mode = "ai"
-            elif char_lower == 'w':
-                with mode_lock:
-                    desired_shift_z = min(1.0, round(desired_shift_z + SHIFT_Z_STEP, 3))
+
+            with mode_lock:
+                new_mode, new_sz, new_sx, new_sy, should_publish, should_quit = apply_key_command(
+                    char, current_mode, desired_shift_z, desired_shift_x, desired_shift_y
+                )
+                current_mode = new_mode
+                desired_shift_z = new_sz
+                desired_shift_x = new_sx
+                desired_shift_y = new_sy
+                if should_publish:
                     publish_mode_cmd(pub_socket)
-            elif char_lower == 's':
-                with mode_lock:
-                    desired_shift_z = max(-1.0, round(desired_shift_z - SHIFT_Z_STEP, 3))
-                    publish_mode_cmd(pub_socket)
-            elif char_lower == 'q':
-                shutting_down = True
-                break
-            
-            if new_mode:
-                with mode_lock:
-                    if current_mode != new_mode:
-                        current_mode = new_mode
-                        publish_mode_cmd(pub_socket)
+                if should_quit:
+                    shutting_down = True
+                    break
         except Exception:
             break
 

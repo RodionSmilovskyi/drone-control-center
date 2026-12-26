@@ -13,8 +13,8 @@ class FlightController:
     def __init__(self):
         # Outer-loop PD velocity gains around iNAV NAV ALTHOLD / NAV POSHOLD
         self.throttle_pid = PIDController(Kp=5.5, Ki=0.0, Kd=1.6, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
-        self.roll_pid = PIDController(Kp=1.0, Ki=0.0, Kd=0.25, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
-        self.pitch_pid = PIDController(Kp=1.0, Ki=0.0, Kd=0.25, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
+        self.roll_pid = PIDController(Kp=4.0, Ki=0.0, Kd=0.8, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
+        self.pitch_pid = PIDController(Kp=4.0, Ki=0.0, Kd=0.8, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
         self.yaw_pid = PIDController(Kp=0.5, Ki=0.0, Kd=0.1, integral_limit=0.2, integral_min=-0.2)
 
         # In iNAV NAV ALTHOLD, 1500 PWM is zero vertical velocity (hold altitude)
@@ -33,8 +33,8 @@ class FlightController:
         self.alt_settle_vel_norm = 0.09 / 3.0
         self.xy_arrival_tol_norm = 0.030
 
-        # Max velocity stick deflection on Roll/Pitch (±80 PWM beyond 1500)
-        self.max_rp_correction = 80.0
+        # Max velocity stick deflection on Roll/Pitch (±150 PWM beyond 1500)
+        self.max_rp_correction = 150.0
         self.max_yaw_correction = 50.0
         self.xy_airborne_threshold_norm = 0.050 / 3.0
 
@@ -104,14 +104,15 @@ class FlightController:
 
         if self.ref_alt_norm is None:
             self.ref_alt_norm = current_alt_norm
-        if self.ref_shift_x_norm is None:
-            self.ref_shift_x_norm = current_shift_x_norm if is_xy_airborne else 0.0
-        if self.ref_shift_y_norm is None:
-            self.ref_shift_y_norm = current_shift_y_norm if is_xy_airborne else 0.0
 
         if not is_xy_airborne:
             self.ref_shift_x_norm = 0.0
             self.ref_shift_y_norm = 0.0
+        else:
+            if self.ref_shift_x_norm is None or abs(desired_shift_x) <= 1e-6:
+                self.ref_shift_x_norm = current_shift_x_norm
+            if self.ref_shift_y_norm is None or abs(desired_shift_y) <= 1e-6:
+                self.ref_shift_y_norm = current_shift_y_norm
 
         desired_alt_norm = float(np.clip(self.ref_alt_norm + desired_shift_z, 0.0, 1.0))
         desired_x_norm = float(np.clip(self.ref_shift_x_norm + desired_shift_x, -1.0, 1.0))
@@ -147,16 +148,21 @@ class FlightController:
             err_y = desired_y_norm - current_shift_y_norm
             # Hold 1500 PWM during stationary hover (desired_shift == 0) so un-gyro-compensated
             # optical flow integration in sensor_real does not fight iNAV's NAV POSHOLD loop.
-            roll_corr = (
-                0.0
-                if (abs(desired_shift_x) <= 1e-6 or abs(err_x) <= self.xy_arrival_tol_norm)
-                else self._apply_deadband_offset(100.0 * roll_out, self.inav_rp_deadband, self.max_rp_correction)
-            )
-            pitch_corr = (
-                0.0
-                if (abs(desired_shift_y) <= 1e-6 or abs(err_y) <= self.xy_arrival_tol_norm)
-                else self._apply_deadband_offset(100.0 * pitch_out, self.inav_rp_deadband, self.max_rp_correction)
-            )
+            # Also apply anti-reversal braking when derivative lead opposes err so we don't kick across deadband.
+            if abs(desired_shift_x) <= 1e-6 or abs(err_x) <= self.xy_arrival_tol_norm:
+                roll_corr = 0.0
+            elif (err_x > 0.0 and roll_out < 0.0) or (err_x < 0.0 and roll_out > 0.0):
+                roll_corr = 0.0
+            else:
+                roll_corr = self._apply_deadband_offset(100.0 * roll_out, self.inav_rp_deadband, self.max_rp_correction)
+
+            if abs(desired_shift_y) <= 1e-6 or abs(err_y) <= self.xy_arrival_tol_norm:
+                pitch_corr = 0.0
+            elif (err_y > 0.0 and pitch_out < 0.0) or (err_y < 0.0 and pitch_out > 0.0):
+                pitch_corr = 0.0
+            else:
+                pitch_corr = self._apply_deadband_offset(100.0 * pitch_out, self.inav_rp_deadband, self.max_rp_correction)
+
             yaw_corr = float(np.clip(100.0 * yaw_out, -self.max_yaw_correction, self.max_yaw_correction))
         else:
             roll_corr = 0.0

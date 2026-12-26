@@ -168,11 +168,57 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertGreater(pitch, 1500 + int(self.fc.inav_rp_deadband))
         self.assertEqual(yaw, 1500)
 
-        # Extreme desired shift clamps Roll/Pitch to 1500 ± 80 ([1420, 1580])
+        # Extreme desired shift clamps Roll/Pitch to 1500 ± 150 ([1350, 1650])
         rc_extreme = handle_ai(obs_origin, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=1.0, desired_shift_y=-1.0)
         self.assertEqual(rc_extreme[0], 1500 + int(self.fc.max_rp_correction))
         self.assertEqual(rc_extreme[1], 1500 - int(self.fc.max_rp_correction))
-        self.assertEqual(self.fc.max_rp_correction, 80.0)
+        self.assertEqual(self.fc.max_rp_correction, 150.0)
+
+    def test_stationary_xy_reanchors_reference_against_optical_flow_drift(self):
+        # Hover stationary while un-gyro-compensated optical flow drifts to (-0.13m, +0.07m)
+        self.fc.reset()
+        self.fc.airborne = True
+        obs_start = np.array([0.4, 1.5, 0.0, 0.0, 0.0, 0.0, 500.0, 0.0, 0.0], dtype=np.float64)
+        handle_ai(obs_start, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
+
+        # Simulate gradual drift over hover, then settled at (-0.13m, +0.07m)
+        obs_drifted = np.array([0.4, 1.5, -0.13, 0.07, 0.0, 0.0, 501.0, 0.0, 0.0], dtype=np.float64)
+        for _ in range(30):
+            rc_stat = handle_ai(obs_drifted, self.fc, dt=0.1, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertEqual(rc_stat[0], 1500)
+        self.assertEqual(rc_stat[1], 1500)
+        self.assertAlmostEqual(self.fc.ref_shift_x_norm, -0.13, places=5)
+        self.assertAlmostEqual(self.fc.ref_shift_y_norm, 0.07, places=5)
+
+        # Now command a -0.05m Left shift from the drifted position: must command leftward (< 1490), not rightward
+        rc_left = handle_ai(obs_drifted, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=-0.05, desired_shift_y=0.0)
+        self.assertLess(rc_left[0], 1500 - int(self.fc.inav_rp_deadband))
+        self.assertEqual(rc_left[1], 1500)
+
+        # Pressing Hold XY (0.0) immediately restores 1500 PWM on Roll
+        rc_hold = handle_ai(obs_drifted, self.fc, dt=0.033, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertEqual(rc_hold[0], 1500)
+        self.assertEqual(rc_hold[1], 1500)
+
+    def test_xy_anti_reversal_holds_1500_on_fast_approach(self):
+        # Fast approach toward +0.15m X and Y targets -> derivative braking opposes err -> hold 1500 PWM
+        self.fc.reset()
+        self.fc.airborne = True
+        self.fc.ref_alt_norm = 0.0
+        self.fc.ref_shift_x_norm = 0.0
+        self.fc.ref_shift_y_norm = 0.0
+
+        for idx, pos in enumerate([0.00, 0.05, 0.10]):
+            obs = np.array([0.4, 1.5, pos, pos, 0.0, 0.0, 600.0 + idx, 0.0, 0.0], dtype=np.float64)
+            rc_approach = handle_ai(obs, self.fc, dt=0.05, desired_shift_z=0.0, desired_shift_x=0.15, desired_shift_y=0.15)
+        self.assertEqual(rc_approach[0], 1500)
+        self.assertEqual(rc_approach[1], 1500)
+
+        # Overshooting beyond xy_arrival_tol_norm (0.20m vs 0.15m) commands active return (< 1490)
+        obs_over = np.array([0.4, 1.5, 0.20, 0.20, 0.0, 0.0, 603.0, 0.0, 0.0], dtype=np.float64)
+        rc_over = handle_ai(obs_over, self.fc, dt=0.05, desired_shift_z=0.0, desired_shift_x=0.15, desired_shift_y=0.15)
+        self.assertLess(rc_over[0], 1500 - int(self.fc.inav_rp_deadband))
+        self.assertLess(rc_over[1], 1500 - int(self.fc.inav_rp_deadband))
 
     def test_level_liftoff_guard_below_ground_threshold(self):
         # When altitude is below 0.050m, Roll/Pitch/Yaw stay strictly at 1500 PWM even with non-zero shift

@@ -87,10 +87,10 @@ set dynamic_gyro_notch_q = 250
 set dynamic_gyro_notch_min_hz = 60
 set dynamic_gyro_notch_mode = 3D
 set setpoint_kalman_q = 200
-set gyro_zero_x = -4
+set gyro_zero_x = -3
 set gyro_zero_y = -6
-set gyro_zero_z = 2
-set ins_gravity_cmss =  989.143
+set gyro_zero_z = 3
+set ins_gravity_cmss =  973.630
 set acc_hardware = ICM42605
 set acczero_y = -8
 set acczero_z = -21
@@ -156,12 +156,11 @@ set antigravity_accelerator =  5.000
 set smith_predictor_delay =  1.768
 set tpa_rate = 20
 set tpa_breakpoint = 1200
-set rc_expo = 80
+set rc_expo = 0
 set rc_yaw_expo = 80
 set roll_rate = 70
 set pitch_rate = 70
 set yaw_rate = 60
-set ez_enabled = ON
 set ez_filter_hz = 90
 set ez_axis_ratio = 116
 set ez_response = 71
@@ -237,4 +236,4 @@ battery_profile 1
 # save configuration
 save
 
-#
+# 
