@@ -189,7 +189,7 @@ class FCReal:
             except Exception as e:
                 self.logger.error(f"send_rc error: {e}")
 
-    def send_sensors(self, altitude_m: float, raw_dx: float, raw_dy: float):
+    def send_sensors(self, altitude_m: float, raw_dx: float, raw_dy: float, opflow_healthy: bool = True):
         """
         Forwards rangefinder altitude, optical flow deltas, and virtual barometer pressure to iNAV via MSPv2.
         IMPORTANT: Do NOT call receive_msg() after send_RAW_msg() for 0x1F01/0x1F02/0x1F05
@@ -207,17 +207,20 @@ class FCReal:
             ok_rf = self.board.send_RAW_msg(MSP2_SENSOR_RANGEFINDER, data=list(rf_payload))
 
             # 2. Optical Flow (0x1F02): <Bii (uint8 quality, int32 motionX, int32 motionY)
-            # Suppress PMW3901 out-of-focus floor glare below minimum focal distance and reject SPI spikes
-            # while keeping quality=255 so OPFLOW=OK stays healthy.
-            if (
-                altitude_m >= MIN_OPFLOW_ALTITUDE_M
-                and abs(raw_dx) <= MAX_OPFLOW_DELTA_PX
-                and abs(raw_dy) <= MAX_OPFLOW_DELTA_PX
-            ):
-                of_dx, of_dy = int(round(raw_dx)), int(round(raw_dy))
+            # Send quality=0 when PMW3901 hardware is unhealthy; otherwise suppress floor glare
+            # below minimum focal distance and reject SPI spikes while keeping quality=255.
+            if not opflow_healthy:
+                of_payload = struct.pack("<Bii", 0, 0, 0)
             else:
-                of_dx, of_dy = 0, 0
-            of_payload = struct.pack("<Bii", 255, of_dx, of_dy)
+                if (
+                    altitude_m >= MIN_OPFLOW_ALTITUDE_M
+                    and abs(raw_dx) <= MAX_OPFLOW_DELTA_PX
+                    and abs(raw_dy) <= MAX_OPFLOW_DELTA_PX
+                ):
+                    of_dx, of_dy = int(round(raw_dx)), int(round(raw_dy))
+                else:
+                    of_dx, of_dy = 0, 0
+                of_payload = struct.pack("<Bii", 255, of_dx, of_dy)
             ok_of = self.board.send_RAW_msg(MSP2_SENSOR_OPTICALFLOW, data=list(of_payload))
 
             # 3. Barometer (0x1F05): <BIfh (uint8 instance, uint32 timeMs, float pressurePa, int16 temp_cC)

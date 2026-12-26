@@ -81,7 +81,7 @@ drone-control-center/
 
 ### 4.1 Shared Memory Layout (`core/shared_memory_manager.py`)
 
-1. **`drone_sensor_data` (9 x `float64`, 72 bytes):**
+1. **`drone_sensor_data` (10 x `float64`, 80 bytes):**
    - `[0]`: `altitude` (meters, down-facing ToF sensor)
    - `[1]`: `front_distance` (meters, front-facing ToF sensor)
    - `[2]`: `shift_x` (accumulated X displacement in meters)
@@ -91,6 +91,7 @@ drone-control-center/
    - `[6]`: `timestamp` (epoch timestamp of sensor update)
    - `[7]`: `raw_flow_dx` (accumulated raw PMW3901 optical flow pixel delta X since last read)
    - `[8]`: `raw_flow_dy` (accumulated raw PMW3901 optical flow pixel delta Y since last read)
+   - `[9]`: `sensor_health_mask` (3-bit hardware health bitmask: `bit 0` = Down ToF fresh `< 1.0 s`, `bit 1` = Front ToF fresh `< 1.0 s`, `bit 2` = PMW3901 `get_id() == (0x49, 0x00)`)
 
 2. **`system_heartbeats` (3 x `float64`, 24 bytes):**
    - `Index 0`: `drone-sensors` heartbeat timestamp
@@ -111,8 +112,8 @@ drone-control-center/
 - **Sensors:**
   - **VL53L1X Downward Time-of-Flight (I2C @ 0x30, GPIO 17 XSHUT):** Distance ranging up to 3.0m (`distance_mode = 2`, `timing_budget = 33ms`, `SYSTEM__INTERMEASUREMENT_PERIOD (0x006C) = 35ms` / ~28.6 Hz) with low-pass filtering ($\alpha = 0.75$), polled on dedicated I2C thread `_poll_tof_loop`.
   - **VL53L1X Forward Time-of-Flight (I2C @ 0x31, GPIO 27 XSHUT):** Distance ranging up to 3.0m (`distance_mode = 2`, `timing_budget = 33ms`, `SYSTEM__INTERMEASUREMENT_PERIOD (0x006C) = 35ms` / ~28.6 Hz) with low-pass filtering ($\alpha = 0.5$), polled on `_poll_tof_loop`.
-  - **PMW3901 Optical Flow (SPI CS @ GPIO 8):** Frame displacement measurement (`get_motion(timeout=0.025)` on dedicated SPI thread `_poll_flow_loop`, SPI clock lowered to `spi_dev.max_speed_hz = 500000` for EMI immunity, 3-attempt startup init retry, and an airborne stall watchdog that logs `id`/`squal`/`raw_sum` diagnostics and auto-reinitializes PMW3901 after `16` consecutive timeouts above `0.08m`) calibrated via `FLOW_METERS_PER_PIXEL_PER_METER = 0.001997`, SPI glitch spike rejection (`MAX_FLOW_STEP_PX = 120` px/frame), low-pass filter ($\alpha = 0.35$), deadband ($0.05$), smooth velocity decay on timeout, and ground cutoff below `0.045m`.
-- **Output:** Accumulates raw PMW3901 pixel deltas (`raw_dx`, `raw_dy`) under `self.lock` while `altitude >= 0.045m` (`GROUND_ALT_THRESHOLD`, zeroed below threshold to suppress floor glare) between 30 Hz `read()` calls (resetting atomically upon `read()`), writes all 9 `float64` values (`[alt, front_dist, sx, sy, vx, vy, timestamp, raw_dx, raw_dy]`) directly to `drone_sensor_data`, and updates `system_heartbeats[0]`.
+  - **PMW3901 Optical Flow (SPI CS @ GPIO 8):** Frame displacement measurement (`get_motion(timeout=0.025)` on dedicated SPI thread `_poll_flow_loop`, SPI clock lowered to `spi_dev.max_speed_hz = 500000` for EMI immunity, 3-attempt startup init retry with GPIO CS handle cleanup on re-init, 1 Hz `get_id() == (0x49, 0x00)` health verification, and an airborne stall watchdog that logs `id`/`squal`/`raw_sum` diagnostics and auto-reinitializes PMW3901 after `16` consecutive timeouts above `0.08m`) calibrated via `FLOW_METERS_PER_PIXEL_PER_METER = 0.001997`, SPI glitch spike rejection (`MAX_FLOW_STEP_PX = 120` px/frame), low-pass filter ($\alpha = 0.35$), deadband ($0.05$), smooth velocity decay on timeout, and ground cutoff below `0.045m`.
+- **Output:** Accumulates raw PMW3901 pixel deltas (`raw_dx`, `raw_dy`) under `self.lock` while `altitude >= 0.045m` (`GROUND_ALT_THRESHOLD`, zeroed below threshold to suppress floor glare) between 30 Hz `read()` calls (resetting atomically upon `read()`), writes all 10 `float64` values (`[alt, front_dist, sx, sy, vx, vy, timestamp, raw_dx, raw_dy, health_mask]`) directly to `drone_sensor_data`, and updates `system_heartbeats[0]`.
 
 #### B. `drone-inference` (`services/drone-inference/`)
 - **Execution Rate:** 100 Hz.
@@ -135,9 +136,9 @@ drone-control-center/
 #### C. `drone-fc` (`services/drone-fc/`)
 - **Execution Rate:** 100 Hz RC loop with event-driven / 20 Hz keepalive MSPv2 sensor forwarding.
 - **Hardware Interface:** Communicates with iNAV (or Betaflight) via serial using MultiWii Serial Protocol (MSP/MSPv2) via `yamspy.MSPy`. Features dynamic serial port detection (`/dev/ttyACM*`, `/dev/ttyUSB*`), multi-attempt initialization with DTR settle times to survive service restarts (using MSPv1 init queries only to avoid `yamspy 0.3.3` MSPv2 `receive_msg()` CRC8 parsing issues), child logger `"drone-fc.real"` so `FCReal` warnings/errors propagate into `logs/fc.log`, a startup MSPv2 barometer health probe + single-shot disarmed `MSP_REBOOT` recovery if iNAV has latched `BARO` `HARDWARE_FAILURE` (`sens=32945`) across a `drone-fc` service restart, and safe disarm sequence upon shutdown.
-- **MSPv2 Sensor Bridge (`send_sensors`):** Reads `drone_sensor_data` (`9 x float64`, 72 bytes) from Shared Memory and forwards rangefinder, optical flow, and virtual barometer frames to iNAV whenever `obs[6]` (`timestamp`) updates or at least every `0.05s` (20 Hz keepalive; sending `0, 0` optical flow deltas on keepalive repeats):
+- **MSPv2 Sensor Bridge (`send_sensors`):** Reads `drone_sensor_data` (`10 x float64`, 80 bytes) from Shared Memory and forwards rangefinder, optical flow, and virtual barometer frames to iNAV whenever `obs[6]` (`timestamp`) updates or at least every `0.05s` (20 Hz keepalive; sending `0, 0` optical flow deltas on keepalive repeats):
   - `MSP2_SENSOR_RANGEFINDER` (`0x1F01`, `<Bi`): `quality = 255`, `distance_mm` when `altitude_m > 0.005m` (else `quality = 0, -1`).
-  - `MSP2_SENSOR_OPTICALFLOW` (`0x1F02`, `<Bii`): `quality = 255` with rounded `raw_dx`, `raw_dy` when `altitude_m >= MIN_OPFLOW_ALTITUDE_M` (`0.08m`) and `abs(raw_dx/raw_dy) <= MAX_OPFLOW_DELTA_PX` (`200`), or `quality = 255, 0, 0` below `0.08m` or on SPI spikes to suppress PMW3901 floor glare and SPI glitches while keeping `OPFLOW` healthy for arming.
+  - `MSP2_SENSOR_OPTICALFLOW` (`0x1F02`, `<Bii`): `quality = 0, 0, 0` if `obs[9]` indicates PMW3901 hardware is unhealthy (`0x00/0x00`), `quality = 255` with rounded `raw_dx`, `raw_dy` when `altitude_m >= MIN_OPFLOW_ALTITUDE_M` (`0.08m`) and `abs(raw_dx/raw_dy) <= MAX_OPFLOW_DELTA_PX` (`200`), or `quality = 255, 0, 0` below `0.08m` or on SPI spikes to suppress PMW3901 floor glare and SPI glitches while keeping `OPFLOW` healthy for arming.
   - `MSP2_SENSOR_BARO` (`0x1F05`, `<BIfh`): `instance = 0`, monotonic `timeMs`, ISA pressure (Pascals) from `altitude_m` via `altitude_to_pressure_pa()`, and `temp = 2500` (25.00 °C), replacing the drifting onboard `DPS310` barometer (`baro_hardware = MSP`).
   - Sent fire-and-forget via `send_RAW_msg` without `receive_msg()` because iNAV returns `MSP_RESULT_NO_REPLY` for `0x1F00..0x1FFF` sensor injection commands.
   - **Armed Telemetry (`FC_DBG`):** While armed (`aux1 > 1500`), `drone-fc` polls `MSP_NAV_STATUS`, `MSP_DEBUG`, `MSP_ATTITUDE` (`roll, pitch`), `MSP_STATUS_EX` (`activeSensors`, `mode`), and `MSP_ALTITUDE` (`fc_alt`) at 5 Hz via `read_flight_debug()` and logs `FC_DBG: nav=... | dbg=... | att=... | sens=... | mode=... | fc_alt=... | aux2=... | alt=... | age=...s` to `logs/fc.log`.
@@ -163,7 +164,7 @@ A terminal user interface implemented with **Rich**:
   - `c`: Center / Hold XY (reset `desired_shift_x` and `desired_shift_y` to `0.0` for immediate `1500 PWM` `NAV POSHOLD` active brake)
   - `q`: Graceful shutdown
 - **Live Panels:**
-  - **Statuses:** Real-time health monitoring of all 3 microservices based on shared memory heartbeat threshold (< 1.0s = OK).
+  - **Statuses:** Real-time health monitoring of all 3 microservices (`Ok` / `Degraded` / `Fail`) based on shared memory heartbeat threshold (< 1.0s) plus per-sensor hardware sub-rows (`Down ToF`, `Front ToF`, `OpFlow (0x49)`) from `obs[9]`.
   - **Live Sensor Data:** Altitude, X/Y drift, normalized velocity, and heartbeat latency.
   - **RC Commands:** Active pulse-width values dispatched to the flight controller.
   - **System Status:** Prominently displays current flight mode (`DISARMED`, `ARMED`, `AI`), active vertical shift (`Shift Z: +X.XXX (+X.XXm)`), horizontal shift targets (`Shift X/Y: +0.00, +0.00`), and RC pulse summary.

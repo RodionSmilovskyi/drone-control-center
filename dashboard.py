@@ -20,7 +20,14 @@ from rich.panel import Panel
 from rich.live import Live
 from rich.text import Text
 from rich.table import Table
-from core.shared_memory_manager import SharedMemoryManager
+from core.shared_memory_manager import (
+    SharedMemoryManager,
+    SENSOR_SHM_FLOATS,
+    SENSOR_SHM_BYTES,
+    SENSOR_HEALTH_DOWN_TOF,
+    SENSOR_HEALTH_FRONT_TOF,
+    SENSOR_HEALTH_OPFLOW,
+)
 
 # Global state
 shutting_down = False
@@ -51,28 +58,69 @@ def signal_handler(sig, frame):
     global shutting_down
     shutting_down = True
 
-def get_status_table(heartbeats: np.ndarray) -> Table:
-    """Creates the status block with dynamic health for all core services."""
+def evaluate_sensor_health(heartbeats: np.ndarray, sensor_data: np.ndarray, now: float = None) -> dict:
+    """Computes service + per-sensor hardware health from heartbeats and obs[9] bitmask."""
+    if now is None:
+        now = time.time()
+    sensors_hb_ok = bool(heartbeats is not None and len(heartbeats) > 0 and heartbeats[0] > 0 and (now - heartbeats[0]) < 1.0)
+    mask = int(round(sensor_data[9])) if (sensor_data is not None and len(sensor_data) > 9) else 0
+    down_tof_ok = sensors_hb_ok and bool(mask & SENSOR_HEALTH_DOWN_TOF)
+    front_tof_ok = sensors_hb_ok and bool(mask & SENSOR_HEALTH_FRONT_TOF)
+    opflow_ok = sensors_hb_ok and bool(mask & SENSOR_HEALTH_OPFLOW)
+    all_sensors_ok = sensors_hb_ok and down_tof_ok and front_tof_ok and opflow_ok
+
+    if not sensors_hb_ok:
+        sensors_label, sensors_style = "Fail", "bold red"
+    elif all_sensors_ok:
+        sensors_label, sensors_style = "Ok", "bold green"
+    else:
+        sensors_label, sensors_style = "Degraded", "bold yellow"
+
+    return {
+        "sensors_hb_ok": sensors_hb_ok,
+        "down_tof_ok": down_tof_ok,
+        "front_tof_ok": front_tof_ok,
+        "opflow_ok": opflow_ok,
+        "all_sensors_ok": all_sensors_ok,
+        "sensors_label": sensors_label,
+        "sensors_style": sensors_style,
+    }
+
+
+def get_status_table(heartbeats: np.ndarray, sensor_data: np.ndarray = None) -> Table:
+    """Creates the status block with dynamic health for all core services and sensors."""
     table = Table.grid(padding=(0, 1))
     table.add_column(style="bold white")
     table.add_column()
 
+    now = time.time()
+    health = evaluate_sensor_health(heartbeats, sensor_data, now=now)
+
     def get_status_style(hb_time):
-        if hb_time > 0 and (time.time() - hb_time) < 1.0:
+        if hb_time > 0 and (now - hb_time) < 1.0:
             return "Ok", "bold green"
         return "Fail", "bold red"
 
-    # Indices: 0: Sensors, 1: Inference, 2: FC
-    service_map = [
-        ("Sensors:", heartbeats[0]),
+    def ok_fail(flag: bool):
+        return ("Ok", "bold green") if flag else ("Fail", "bold red")
+
+    table.add_row("Sensors:", f"[{health['sensors_style']}]{health['sensors_label']}[/{health['sensors_style']}]")
+    for sub_label, flag in (
+        ("  Down ToF:", health["down_tof_ok"]),
+        ("  Front ToF:", health["front_tof_ok"]),
+        ("  OpFlow (0x49):", health["opflow_ok"]),
+    ):
+        text, style = ok_fail(flag)
+        table.add_row(sub_label, f"[{style}]{text}[/{style}]")
+
+    # Indices: 1: Inference, 2: FC
+    for label, hb in (
         ("Inference:", heartbeats[1]),
         ("FC:", heartbeats[2]),
-    ]
-
-    for label, hb in service_map:
+    ):
         text, style = get_status_style(hb)
         table.add_row(label, f"[{style}]{text}[/{style}]")
-    
+
     return table
 
 def get_sensor_table(data: np.ndarray) -> Table:
@@ -151,14 +199,16 @@ def generate_dashboard(
             expand=True
         )
 
-    status_table = get_status_table(heartbeats)
+    status_table = get_status_table(heartbeats, sensor_data)
     sensor_table = get_sensor_table(sensor_data)
     rc_table = get_rc_table(rc_commands)
     mode_panel = get_mode_panel(mode, rc_commands, shift_z, shift_x, shift_y)
     
-    system_ok = (heartbeats[0] > 0 and (time.time() - heartbeats[0]) < 1.0) and \
-                (heartbeats[1] > 0 and (time.time() - heartbeats[1]) < 1.0) and \
-                (heartbeats[2] > 0 and (time.time() - heartbeats[2]) < 1.0)
+    now = time.time()
+    health = evaluate_sensor_health(heartbeats, sensor_data, now=now)
+    system_ok = health["all_sensors_ok"] and \
+                (heartbeats[1] > 0 and (now - heartbeats[1]) < 1.0) and \
+                (heartbeats[2] > 0 and (now - heartbeats[2]) < 1.0)
     
     status_block = Panel(
         status_table,
@@ -304,13 +354,13 @@ def main():
     rc_sub.setsockopt_string(zmq.SUBSCRIBE, "")
 
     shm_name = "drone_sensor_data"
-    shm_size = 9 * 8
+    shm_size = SENSOR_SHM_BYTES
     
     hb_shm_name = "system_heartbeats"
     hb_shm_size = 3 * 8
 
     # Try to connect to SHM, if not exists, use zeros
-    sensor_data = np.zeros(9, dtype=np.float64)
+    sensor_data = np.zeros(SENSOR_SHM_FLOATS, dtype=np.float64)
     heartbeats = np.zeros(3, dtype=np.float64)
     rc_commands = [1000, 1000, 1000, 1000, 1000, 1000]
 
@@ -351,7 +401,7 @@ def main():
                     
                     if shm_mgr:
                         try:
-                            sensor_data = shm_mgr.read_array(np.float64, (9,))
+                            sensor_data = shm_mgr.read_array(np.float64, (SENSOR_SHM_FLOATS,))
                         except Exception:
                             if shm_mgr:
                                 shm_mgr.close()

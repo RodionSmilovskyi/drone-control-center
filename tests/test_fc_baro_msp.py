@@ -136,6 +136,19 @@ class TestFCBaroMSP(unittest.TestCase):
         self.assertEqual(calls[1].args[0], 0x1F02)
         self.assertEqual(struct.unpack("<Bii", bytes(calls[1].kwargs["data"])), (255, 32, -45))
 
+    def test_send_sensors_marks_opflow_quality_zero_when_unhealthy(self):
+        fc = self._make_fc()
+        fc.send_sensors(0.40, 12.0, -8.0, opflow_healthy=False)
+        calls = fc.board.send_RAW_msg.call_args_list
+        self.assertEqual(calls[1].args[0], 0x1F02)
+        self.assertEqual(struct.unpack("<Bii", bytes(calls[1].kwargs["data"])), (0, 0, 0))
+
+        fc.board.send_RAW_msg.reset_mock()
+        fc.send_sensors(0.40, 12.0, -8.0, opflow_healthy=True)
+        calls = fc.board.send_RAW_msg.call_args_list
+        self.assertEqual(calls[1].args[0], 0x1F02)
+        self.assertEqual(struct.unpack("<Bii", bytes(calls[1].kwargs["data"])), (255, 12, -8))
+
     def test_send_sensors_warns_when_msp_send_returns_false(self):
         fc = self._make_fc()
         fc.board.send_RAW_msg.side_effect = [True, False, True]

@@ -10,7 +10,7 @@ import logging
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
 
-from core.shared_memory_manager import SharedMemoryManager
+from core.shared_memory_manager import SharedMemoryManager, SENSOR_SHM_FLOATS, SENSOR_SHM_BYTES
 from core.drone_logging import setup_logger
 from flight_controller import FlightController
 
@@ -141,9 +141,9 @@ def main():
     rc_pub.setsockopt(zmq.CONFLATE, 1)
     rc_pub.bind("tcp://127.0.0.1:5556")
 
-    # Shared Memory for observations (9 doubles: 72 bytes)
+    # Shared Memory for observations (10 doubles: 80 bytes)
     shm_name = "drone_sensor_data"
-    shm_size = 9 * 8  # 9 doubles
+    shm_size = SENSOR_SHM_BYTES  # 10 doubles
     shm_mgr = None
 
     # Heartbeat setup
@@ -244,7 +244,7 @@ def main():
                 pass
 
             # 2. Read observation from Shared Memory
-            obs = np.zeros(9, dtype=np.float64)
+            obs = np.zeros(SENSOR_SHM_FLOATS, dtype=np.float64)
             if shm_mgr is None:
                 try:
                     shm_mgr = SharedMemoryManager(shm_name, shm_size, create=False)
@@ -253,7 +253,7 @@ def main():
             
             if shm_mgr:
                 try:
-                    obs = shm_mgr.read_array(np.float64, (9,))
+                    obs = shm_mgr.read_array(np.float64, (SENSOR_SHM_FLOATS,))
                     now = time.time()
                     if obs[6] > 0 and (now - obs[6]) > 1.0 and (now - last_shm_reopen_time) >= 1.0:
                         logger.warning(

@@ -1,6 +1,11 @@
 import time
 import math
 import random
+import os
+import sys
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
+from core.shared_memory_manager import SENSOR_HEALTH_ALL
 
 class SensorMock:
     def __init__(self):
@@ -33,4 +38,5 @@ class SensorMock:
             max(-1.0, min(1.0, velocity_y + noise())),
             0.0,
             0.0,
+            float(SENSOR_HEALTH_ALL),
         ]

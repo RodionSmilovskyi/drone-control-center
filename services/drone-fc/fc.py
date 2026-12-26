@@ -9,7 +9,12 @@ import logging
 # Add project root to sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
 
-from core.shared_memory_manager import SharedMemoryManager
+from core.shared_memory_manager import (
+    SharedMemoryManager,
+    SENSOR_SHM_FLOATS,
+    SENSOR_SHM_BYTES,
+    SENSOR_HEALTH_OPFLOW,
+)
 from core.drone_logging import setup_logger
 
 DRONE_ENV = os.environ.get("DRONE_ENV", "PI")
@@ -56,7 +61,7 @@ def main():
 
     # Sensor SHM Setup for iNAV MSPv2 sensor forwarding
     sensor_shm_name = "drone_sensor_data"
-    sensor_shm_size = 9 * 8
+    sensor_shm_size = SENSOR_SHM_BYTES
     sensor_shm_mgr = None
     last_sensor_ts = 0.0
     last_sensor_send_time = 0.0
@@ -119,7 +124,7 @@ def main():
 
             if sensor_shm_mgr and hasattr(provider, "send_sensors"):
                 try:
-                    obs = sensor_shm_mgr.read_array(np.float64, (9,))
+                    obs = sensor_shm_mgr.read_array(np.float64, (SENSOR_SHM_FLOATS,))
                     now = time.time()
                     sensor_ts = float(obs[6])
                     if is_sensor_shm_stale(sensor_ts, now):
@@ -139,7 +144,8 @@ def main():
                         last_sent_alt = float(obs[0])
                         dx = obs[7] if is_new_frame else 0.0
                         dy = obs[8] if is_new_frame else 0.0
-                        provider.send_sensors(obs[0], dx, dy)
+                        opflow_healthy = bool(int(round(obs[9])) & SENSOR_HEALTH_OPFLOW)
+                        provider.send_sensors(obs[0], dx, dy, opflow_healthy=opflow_healthy)
                 except Exception:
                     sensor_shm_mgr.close()
                     sensor_shm_mgr = None

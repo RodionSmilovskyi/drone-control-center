@@ -491,6 +491,21 @@ When reading [`logs/inference.log`](file:///home/rodion/projects/drone-control-c
   - Added `_read_flow_diagnostics()` and an airborne stall watchdog (`AIRBORNE_FLOW_STALL_TIMEOUTS = 16` consecutive `RuntimeError` timeouts while `altitude >= 0.08 m`) that logs `id`/`squal`/`raw_sum` to `logs/sensor.log` and auto-reinitializes PMW3901, plus 1 Hz rate-limited logging for unexpected SPI errors.
 - **Validation Status:** Local unit tests passed; awaiting on-device Raspberry Pi verification.
 
+### Entry 23 — Per-Sensor Hardware Health Bitmask (`0x49/0x00` Check) in SHM, Dashboard & MSPv2 OpFlow Quality (2026-12-26)
+- **Files / Config Modified:**
+  - [`core/shared_memory_manager.py`](file:///home/rodion/projects/drone-control-center/core/shared_memory_manager.py) (`SENSOR_SHM_FLOATS = 10`, `SENSOR_SHM_BYTES = 80`, `SENSOR_HEALTH_DOWN_TOF`, `SENSOR_HEALTH_FRONT_TOF`, `SENSOR_HEALTH_OPFLOW`, `SENSOR_HEALTH_ALL`)
+  - [`services/drone-sensors/sensor_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py), [`sensor_mock.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_mock.py), [`sensor.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor.py) (`_close_flow()` GPIO CS release, 1 Hz `get_id() == (0x49, 0x00)` verification, `get_health_mask()` at `obs[9]`)
+  - [`services/drone-fc/fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py), [`fc_mock.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_mock.py), [`fc.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc.py) (sends `quality = 0` in `MSP2_SENSOR_OPTICALFLOW` when `SENSOR_HEALTH_OPFLOW` is cleared)
+  - [`services/drone-inference/inference.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/inference.py) (`SENSOR_SHM_BYTES` / `SENSOR_SHM_FLOATS`)
+  - [`dashboard.py`](file:///home/rodion/projects/drone-control-center/dashboard.py) (`evaluate_sensor_health()`, `Sensors: Ok / Degraded / Fail` + `Down ToF`, `Front ToF`, `OpFlow (0x49)` sub-rows)
+  - [`tests/test_sensor_tof.py`](file:///home/rodion/projects/drone-control-center/tests/test_sensor_tof.py), [`tests/test_fc_baro_msp.py`](file:///home/rodion/projects/drone-control-center/tests/test_fc_baro_msp.py), [`tests/test_dashboard_controls.py`](file:///home/rodion/projects/drone-control-center/tests/test_dashboard_controls.py), [`tests/test_dashboard_sensors.py`](file:///home/rodion/projects/drone-control-center/tests/test_dashboard_sensors.py)
+  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) & [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
+- **Adjustments Made:**
+  - Expanded `drone_sensor_data` from 9 to 10 `float64` values (`obs[9]` = 3-bit hardware health bitmask) so a dead PMW3901 (`0x00/0x00`) or stale ToF sensor immediately turns `dashboard.py` `Sensors:` to `Degraded` and flags `OpFlow (0x49): Fail` instead of showing green `Ok`.
+  - Added `_close_flow()` in `sensor_real.py` to release `pmw3901`'s SPI and GPIO CS handles before re-init, preventing `[Errno 16] Device or resource busy` during automatic recovery.
+  - Updated `fc.py` / `fc_real.py` to send `quality = 0` in `MSP2_SENSOR_OPTICALFLOW` whenever `SENSOR_HEALTH_OPFLOW` is cleared.
+- **Validation Status:** Local unit tests passed; awaiting on-device Raspberry Pi verification.
+
 ---
 
 ## 7. Deferred Backlog & Next Major Stages

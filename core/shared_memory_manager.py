@@ -4,6 +4,13 @@ from multiprocessing import resource_tracker
 import numpy as np
 from typing import Optional, Any
 
+SENSOR_SHM_FLOATS = 10
+SENSOR_SHM_BYTES = SENSOR_SHM_FLOATS * 8
+SENSOR_HEALTH_DOWN_TOF = 1 << 0   # 1: Downward VL53L1X healthy & fresh
+SENSOR_HEALTH_FRONT_TOF = 1 << 1  # 2: Forward VL53L1X healthy & fresh
+SENSOR_HEALTH_OPFLOW = 1 << 2     # 4: PMW3901 Optical Flow ID == (0x49, 0x00)
+SENSOR_HEALTH_ALL = SENSOR_HEALTH_DOWN_TOF | SENSOR_HEALTH_FRONT_TOF | SENSOR_HEALTH_OPFLOW
+
 def unregister_shm(name: str):
     """
     Directly unregister a shared memory segment from the resource tracker.

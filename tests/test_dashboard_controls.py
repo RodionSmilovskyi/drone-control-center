@@ -2,6 +2,7 @@ import os
 import sys
 import unittest
 from unittest.mock import MagicMock
+import numpy as np
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -91,6 +92,34 @@ class TestDashboardControls(unittest.TestCase):
         mode, sz, sx, sy, pub, quit_flag = dashboard.apply_key_command("q", "ai", 0.15, 0.25, -0.35)
         self.assertTrue(quit_flag)
         self.assertFalse(pub)
+
+    def test_evaluate_sensor_health_reports_ok_degraded_and_fail(self):
+        now = 1000.0
+        hbs = np.array([now - 0.1, now - 0.1, now - 0.1], dtype=np.float64)
+
+        # All 3 sensors healthy (bitmask = 7)
+        obs_ok = np.zeros(10, dtype=np.float64)
+        obs_ok[9] = 7.0
+        h_ok = dashboard.evaluate_sensor_health(hbs, obs_ok, now=now)
+        self.assertTrue(h_ok["all_sensors_ok"])
+        self.assertEqual(h_ok["sensors_label"], "Ok")
+
+        # OpFlow dead (bitmask = 3: Down + Front ToF only) -> Degraded
+        obs_deg = np.zeros(10, dtype=np.float64)
+        obs_deg[9] = 3.0
+        h_deg = dashboard.evaluate_sensor_health(hbs, obs_deg, now=now)
+        self.assertFalse(h_deg["all_sensors_ok"])
+        self.assertTrue(h_deg["down_tof_ok"])
+        self.assertTrue(h_deg["front_tof_ok"])
+        self.assertFalse(h_deg["opflow_ok"])
+        self.assertEqual(h_deg["sensors_label"], "Degraded")
+
+        # Stale heartbeat -> Fail
+        hbs_stale = np.array([now - 2.0, now - 0.1, now - 0.1], dtype=np.float64)
+        h_fail = dashboard.evaluate_sensor_health(hbs_stale, obs_ok, now=now)
+        self.assertFalse(h_fail["sensors_hb_ok"])
+        self.assertFalse(h_fail["all_sensors_ok"])
+        self.assertEqual(h_fail["sensors_label"], "Fail")
 
 
 if __name__ == "__main__":

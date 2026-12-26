@@ -73,10 +73,18 @@ class TestSensorOpticalFlowRecovery(unittest.TestCase):
         sr.logger = logging.getLogger("Sensor_Real_Test")
         sr.flow = None
         sr.altitude = 0.0
+        sr.front_dist = 0.0
+        sr.shift_x = 0.0
+        sr.shift_y = 0.0
         sr.vel_x_norm = 0.0
         sr.vel_y_norm = 0.0
         sr.filtered_dx = 0.0
         sr.filtered_dy = 0.0
+        sr.raw_dx = 0.0
+        sr.raw_dy = 0.0
+        sr.last_down_tof_time = 0.0
+        sr.last_front_tof_time = 0.0
+        sr.flow_healthy = False
         sr.ALPHA_VEL = 0.3
         sr.last_time = time.time()
         sr.stop_thread = False
@@ -87,10 +95,12 @@ class TestSensorOpticalFlowRecovery(unittest.TestCase):
         sr = self._make_bare_sensor()
         old_flow = MagicMock()
         old_flow.spi_dev = MagicMock()
+        old_flow._cs = MagicMock()
         sr.flow = old_flow
 
         good_flow = MagicMock()
         good_flow.spi_dev = MagicMock()
+        good_flow.get_id.return_value = (0x49, 0x00)
 
         with patch.object(
             self.sensor_real.pmw3901,
@@ -104,7 +114,9 @@ class TestSensorOpticalFlowRecovery(unittest.TestCase):
             ok = sr._init_flow(max_attempts=3, retry_delay=0.01)
 
         self.assertTrue(ok)
+        self.assertTrue(sr.flow_healthy)
         old_flow.spi_dev.close.assert_called_once()
+        old_flow._cs.release.assert_called_once()
         self.assertEqual(ctor_mock.call_count, 2)
         self.assertIs(sr.flow, good_flow)
         good_flow.set_rotation.assert_called_once_with(0)
@@ -115,6 +127,7 @@ class TestSensorOpticalFlowRecovery(unittest.TestCase):
         sr_floor = self._make_bare_sensor()
         sr_floor.altitude = 0.01
         floor_flow = MagicMock()
+        floor_flow.get_id.return_value = (0x49, 0x00)
         stall_count = self.sensor_real.AIRBORNE_FLOW_STALL_TIMEOUTS
         calls = {"n": 0}
 
@@ -158,6 +171,52 @@ class TestSensorOpticalFlowRecovery(unittest.TestCase):
         reinit_mock.assert_called_once_with(max_attempts=2, retry_delay=0.05)
         warn_mock.assert_called_once()
         self.assertIn("squal=120", warn_mock.call_args.args[0])
+
+    def test_flow_periodic_id_check_detects_0x00_and_triggers_reinit(self):
+        sr = self._make_bare_sensor()
+        sr.flow_healthy = True
+        bad_flow = MagicMock()
+        bad_flow.get_id.return_value = (0x00, 0x00)
+        sr.flow = bad_flow
+
+        def stop_after_reinit(**kwargs):
+            sr.stop_thread = True
+            return False
+
+        with patch.object(sr, "_init_flow", side_effect=stop_after_reinit) as reinit_mock, patch.object(
+            self.sensor_real.time, "time", side_effect=[100.0, 102.0, 103.0]
+        ), patch.object(sr.logger, "warning") as warn_mock:
+            sr._poll_flow_loop()
+
+        self.assertFalse(sr.flow_healthy)
+        reinit_mock.assert_called_once_with(max_attempts=2, retry_delay=0.05)
+        warn_mock.assert_called_once()
+        self.assertIn("0x00/0x00", warn_mock.call_args.args[0])
+
+    def test_read_reports_per_sensor_health_bitmask(self):
+        sr = self._make_bare_sensor()
+        sr.flow = MagicMock()
+        now = time.time()
+
+        # All healthy (1 | 2 | 4 = 7)
+        sr.last_down_tof_time = now
+        sr.last_front_tof_time = now
+        sr.flow_healthy = True
+        self.assertEqual(sr.read()[8], 7.0)
+
+        # OpFlow dead -> Down + Front only (1 | 2 = 3)
+        sr.flow_healthy = False
+        self.assertEqual(sr.read()[8], 3.0)
+
+        # Front ToF stale, OpFlow healthy -> Down + OpFlow (1 | 4 = 5)
+        sr.last_front_tof_time = now - 5.0
+        sr.flow_healthy = True
+        self.assertEqual(sr.read()[8], 5.0)
+
+        # All dead -> 0
+        sr.last_down_tof_time = now - 5.0
+        sr.flow_healthy = False
+        self.assertEqual(sr.read()[8], 0.0)
 
 
 if __name__ == "__main__":

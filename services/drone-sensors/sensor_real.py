@@ -1,5 +1,6 @@
 import time
 import struct
+import gc
 import board
 import digitalio
 import adafruit_vl53l1x
@@ -13,6 +14,11 @@ import math
 # Add project root to sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
 from core.drone_logging import setup_logger
+from core.shared_memory_manager import (
+    SENSOR_HEALTH_DOWN_TOF,
+    SENSOR_HEALTH_FRONT_TOF,
+    SENSOR_HEALTH_OPFLOW,
+)
 
 MAX_XY_SHIFT = 1.0
 
@@ -34,6 +40,9 @@ VL53L1X_INTER_MEASUREMENT_MS = 35
 PMW3901_SPI_MAX_SPEED_HZ = 500000
 PMW3901_INIT_RETRIES = 3
 PMW3901_INIT_RETRY_DELAY_S = 0.15
+PMW3901_EXPECTED_ID = (0x49, 0x00)
+PMW3901_HEALTH_CHECK_INTERVAL_S = 1.0
+SENSOR_FRESH_TIMEOUT_S = 1.0
 AIRBORNE_FLOW_WATCHDOG_ALT_M = 0.08
 AIRBORNE_FLOW_STALL_TIMEOUTS = 16
 
@@ -90,6 +99,10 @@ class SensorReal:
         self.filtered_dy = 0.0
         self.raw_dx = 0.0
         self.raw_dy = 0.0
+
+        self.last_down_tof_time = 0.0
+        self.last_front_tof_time = 0.0
+        self.flow_healthy = False
 
         self.lock = threading.Lock()
         self._init_hardware()
@@ -171,18 +184,38 @@ class SensorReal:
         except Exception as e:
             self.logger.critical(f"Hardware Initialization Error: {e}")
 
+    def _close_flow(self):
+        """Releases PMW3901 SPI and GPIO CS handles cleanly before re-init."""
+        old_flow = self.flow
+        self.flow = None
+        if old_flow is not None:
+            if hasattr(old_flow, "spi_dev") and old_flow.spi_dev is not None:
+                try:
+                    old_flow.spi_dev.close()
+                except Exception:
+                    pass
+            for attr in ("_gpio", "_cs", "_chip", "_line", "_lines"):
+                handle = getattr(old_flow, attr, None)
+                if handle is not None:
+                    for method in ("release", "close"):
+                        fn = getattr(handle, method, None)
+                        if callable(fn):
+                            try:
+                                fn()
+                            except Exception:
+                                pass
+            del old_flow
+            gc.collect()
+
     def _init_flow(
         self,
         max_attempts: int = PMW3901_INIT_RETRIES,
         retry_delay: float = PMW3901_INIT_RETRY_DELAY_S,
     ) -> bool:
         """Initializes (or re-initializes) PMW3901 optical flow with retries and SPI speed cap."""
-        if self.flow is not None and hasattr(self.flow, "spi_dev") and self.flow.spi_dev is not None:
-            try:
-                self.flow.spi_dev.close()
-            except Exception:
-                pass
-        self.flow = None
+        with self.lock:
+            self.flow_healthy = False
+        self._close_flow()
 
         for attempt in range(1, max_attempts + 1):
             try:
@@ -190,18 +223,30 @@ class SensorReal:
                 flow.set_rotation(0)
                 if hasattr(flow, "spi_dev") and flow.spi_dev is not None:
                     flow.spi_dev.max_speed_hz = PMW3901_SPI_MAX_SPEED_HZ
+                chip_id, rev = flow.get_id()
+                if (chip_id, rev) != PMW3901_EXPECTED_ID:
+                    raise RuntimeError(
+                        f"Invalid PMW3901 ID after init: 0x{chip_id:02x}/0x{rev:02x}"
+                    )
+                if hasattr(flow, "spi_dev") and flow.spi_dev is not None:
                     self.logger.info(
                         f"Optical Flow initialized (attempt {attempt}/{max_attempts}, "
-                        f"SPI max_speed_hz={flow.spi_dev.max_speed_hz})."
+                        f"id=0x{chip_id:02x}/0x{rev:02x}, SPI max_speed_hz={flow.spi_dev.max_speed_hz})."
                     )
                 else:
-                    self.logger.info(f"Optical Flow initialized (attempt {attempt}/{max_attempts}).")
-                self.flow = flow
+                    self.logger.info(
+                        f"Optical Flow initialized (attempt {attempt}/{max_attempts}, id=0x{chip_id:02x}/0x{rev:02x})."
+                    )
+                with self.lock:
+                    self.flow = flow
+                    self.flow_healthy = True
                 return True
             except Exception as e:
                 log_fn = self.logger.error if attempt == max_attempts else self.logger.warning
                 log_fn(f"Failed to init Optical Flow (attempt {attempt}/{max_attempts}): {e}")
-                self.flow = None
+                with self.lock:
+                    self.flow_healthy = False
+                self._close_flow()
                 if attempt < max_attempts and retry_delay > 0.0:
                     time.sleep(retry_delay)
         return False
@@ -231,6 +276,9 @@ class SensorReal:
                 new_alt = self.altitude
                 new_front = self.front_dist
 
+            down_updated = False
+            front_updated = False
+
             # 1. Altitude Reading
             if self.sensor_down:
                 try:
@@ -239,6 +287,7 @@ class SensorReal:
                         if raw_dist is not None:
                             raw_alt_m = max(0.0, min(self.MAX_ALTITUDE, raw_dist / 100.0))
                             new_alt = (self.ALPHA_ALT * raw_alt_m) + ((1.0 - self.ALPHA_ALT) * new_alt)
+                            down_updated = True
                         self.sensor_down.clear_interrupt()
                 except Exception:
                     pass
@@ -251,13 +300,19 @@ class SensorReal:
                         if raw_front_dist is not None:
                             raw_front_m = max(0.0, min(self.MAX_FRONT_DISTANCE, raw_front_dist / 100.0))
                             new_front = (self.ALPHA_FRONT * raw_front_m) + ((1.0 - self.ALPHA_FRONT) * new_front)
+                            front_updated = True
                         self.sensor_front.clear_interrupt()
                 except Exception:
                     pass
 
+            now = time.time()
             with self.lock:
                 self.altitude = new_alt
                 self.front_dist = new_front
+                if down_updated:
+                    self.last_down_tof_time = now
+                if front_updated:
+                    self.last_front_tof_time = now
                 if new_alt < self.GROUND_ALT_THRESHOLD:
                     self.shift_x = 0.0
                     self.shift_y = 0.0
@@ -274,6 +329,7 @@ class SensorReal:
         consecutive_airborne_timeouts = 0
         last_flow_err_log = 0.0
         last_flow_retry_time = 0.0
+        last_flow_id_check = 0.0
 
         while not self.stop_thread:
             current_time = time.time()
@@ -281,6 +337,31 @@ class SensorReal:
             self.last_time = current_time
 
             if self.flow:
+                if (current_time - last_flow_id_check) >= PMW3901_HEALTH_CHECK_INTERVAL_S:
+                    last_flow_id_check = current_time
+                    try:
+                        chip_id, rev = self.flow.get_id()
+                        if (chip_id, rev) == PMW3901_EXPECTED_ID:
+                            with self.lock:
+                                self.flow_healthy = True
+                        else:
+                            with self.lock:
+                                self.flow_healthy = False
+                            self.logger.warning(
+                                f"Optical flow ID check failed (got 0x{chip_id:02x}/0x{rev:02x}, "
+                                "expected 0x49/0x00); re-initializing PMW3901..."
+                            )
+                            self._init_flow(max_attempts=2, retry_delay=0.05)
+                            consecutive_airborne_timeouts = 0
+                            continue
+                    except Exception as e:
+                        with self.lock:
+                            self.flow_healthy = False
+                        self.logger.warning(f"Optical flow ID check error ({e}); re-initializing PMW3901...")
+                        self._init_flow(max_attempts=2, retry_delay=0.05)
+                        consecutive_airborne_timeouts = 0
+                        continue
+
                 try:
                     motion = self.flow.get_motion(timeout=0.025)
                     consecutive_airborne_timeouts = 0
@@ -349,6 +430,8 @@ class SensorReal:
                         consecutive_airborne_timeouts += 1
                         if consecutive_airborne_timeouts >= AIRBORNE_FLOW_STALL_TIMEOUTS:
                             diag = self._read_flow_diagnostics()
+                            with self.lock:
+                                self.flow_healthy = False
                             self.logger.warning(
                                 f"Optical flow stalled airborne ({consecutive_airborne_timeouts} timeouts, "
                                 f"alt={cur_alt:.3f}m, {diag}); re-initializing PMW3901..."
@@ -369,6 +452,8 @@ class SensorReal:
                         self.logger.warning(f"Optical flow poll error: {type(e).__name__}: {e}")
                     time.sleep(0.01)
             else:
+                with self.lock:
+                    self.flow_healthy = False
                 consecutive_airborne_timeouts = 0
                 if current_time - last_flow_retry_time >= 2.0:
                     last_flow_retry_time = current_time
@@ -380,7 +465,25 @@ class SensorReal:
             self.shift_x = 0.0
             self.shift_y = 0.0
 
+    def get_health_mask(self, now: float = None) -> int:
+        """Returns 3-bit hardware health bitmask (Down ToF, Front ToF, PMW3901 0x49/0x00)."""
+        if now is None:
+            now = time.time()
+        with self.lock:
+            down_ok = self.last_down_tof_time > 0.0 and (now - self.last_down_tof_time) < SENSOR_FRESH_TIMEOUT_S
+            front_ok = self.last_front_tof_time > 0.0 and (now - self.last_front_tof_time) < SENSOR_FRESH_TIMEOUT_S
+            flow_ok = self.flow is not None and self.flow_healthy
+        mask = 0
+        if down_ok:
+            mask |= SENSOR_HEALTH_DOWN_TOF
+        if front_ok:
+            mask |= SENSOR_HEALTH_FRONT_TOF
+        if flow_ok:
+            mask |= SENSOR_HEALTH_OPFLOW
+        return mask
+
     def read(self):
+        health_mask = self.get_health_mask()
         with self.lock:
             dx, dy = self.raw_dx, self.raw_dy
             self.raw_dx = 0.0
@@ -396,4 +499,5 @@ class SensorReal:
                 -self.vel_x_norm,
                 dx,
                 dy,
+                float(health_mask),
             ]
