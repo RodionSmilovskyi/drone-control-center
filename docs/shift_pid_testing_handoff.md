@@ -44,7 +44,7 @@ The **Drone Control Center** runs on a **Raspberry Pi Zero 2 W** (512 MB RAM, `D
 
 | Component / Axis | Attribute | Gains / Parameters | Neutral (`0 m/s`) | Deadband Offset | Arrival Tolerance | Command Bounds (PWM) |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
-| **Vertical (Z)** | `throttle_pid` | `Kp=14.0, Ki=0.0, Kd=3.5, d_alpha=0.4` | `1500` | `inav_thr_deadband = 20.0` | `±2.5 cm` enter / `±4.5 cm` exit hysteresis (reset on target change, plus anti-reversal clamp) | `[-120, +140]` (`[1380, 1640]`, hard `[1350, 1700]`) |
+| **Vertical (Z)** | `throttle_pid` | `Kp=9.0, Ki=0.0, Kd=2.7, d_alpha=0.4` | `1500` | `inav_thr_deadband = 20.0` | `±2.5 cm` enter / `±4.5 cm` exit hysteresis (reset on target change, plus anti-reversal clamp) | `[-100, +100]` (`[1400, 1600]`, hard `[1350, 1700]`) |
 | **Roll (X)** | `roll_pid` | `Kp=4.0, Ki=0.0, Kd=0.8, d_alpha=0.4` | `1500` | `inav_rp_deadband = 10.0` | `desired_shift_x == 0` or `0.030` (`3 cm`) + anti-reversal | `±150` (`[1350, 1650]`), `1500` below `0.050 m` & stationary (re-anchors `ref_shift_x`) |
 | **Pitch (Y)** | `pitch_pid` | `Kp=4.0, Ki=0.0, Kd=0.8, d_alpha=0.4` | `1500` | `inav_rp_deadband = 10.0` | `desired_shift_y == 0` or `0.030` (`3 cm`) + anti-reversal | `±150` (`[1350, 1650]`), `1500` below `0.050 m` & stationary (re-anchors `ref_shift_y`) |
 | **Yaw** | `yaw_pid` | `Kp=0.5, Ki=0.0, Kd=0.1` | `1500` | `—` | `—` | `±50` (`[1450, 1550]`) |
@@ -521,6 +521,18 @@ When reading [`logs/inference.log`](file:///home/rodion/projects/drone-control-c
   - Added live 4S battery readout (`V` + `V/cell`) and warnings (`LOW < 14.80 V / 3.70 V/c`, `CRITICAL < 14.00 V / 3.50 V/c`, `HIGH > 17.20 V`) to `dashboard.py`.
 - **Validation Status:** Local unit tests passed (`46/46 OK`); awaiting on-device Raspberry Pi verification of battery readout and Stage 1A re-test on a charged pack.
 
+### Entry 26 — Stage 1A Vertical Z-Loop Damping Polish (`Kp=9.0, Kd=2.7`, `±100 PWM`) (2026-12-26)
+- **Files / Config Modified:**
+  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py) (`throttle_pid` `Kp=9.0, Kd=2.7`, `max_climb_correction=100.0`, `max_descent_correction=-100.0`)
+  - [`tests/test_inference_altitude.py`](file:///home/rodion/projects/drone-control-center/tests/test_inference_altitude.py) (updated lead-braking & bounds assertions/comments)
+  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) & [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
+- **Stage 1A Flight Telemetry (`2026-12-26 18:10:15–18:10:47`, `31.7 s` airborne, `941` frames — [`logs/inference.log`](file:///home/rodion/projects/drone-control-center/logs/inference.log), [`logs/fc.log`](file:///home/rodion/projects/drone-control-center/logs/fc.log), [`logs/sensor.log`](file:///home/rodion/projects/drone-control-center/logs/sensor.log)):**
+  - **Tracking, Yaw & Sensor Wins:** `w`/`s` shifts tracked cleanly across `0.30 -> 0.54 -> 0.24 m` (locking `+0.30 m` at `0.307–0.318 m` with `97%` `RC[2]=1500`); IMU yaw (`att[2]`) held `70°–88°`; `h=7` on 100% of frames; `logs/sensor.log` = **0 bytes**; `sens=179`, `mode=21513`.
+  - **Findings:** (1) `Kp=14.0, Kd=3.5` (`+140/-120 PWM`) caused a `~2.4 s` initial vertical bounce (`0.25–0.50 m`) over `t=0–10 s` before settling; (2) live `vbat` revealed `16.30 -> 12.30 V` sag under `~22 A` hover draw on the Tattu 650 mAh 95C 4S pack; (3) `SURFACE` mode held a `~0.26–0.28 m` floor when commanded below `+0.15 m`.
+- **Adjustments Made:**
+  - Polishes `throttle_pid` to `Kp=9.0, Kd=2.7` (`0.30 s` lead time) and clamps to `±100 PWM` (`[1400, 1600]`) while keeping the `±2.5 / ±4.5 cm` arrival hysteresis.
+- **Validation Status:** Local unit tests passed (`46/46 OK`); awaiting on-device Raspberry Pi Stage 1A verification flight (`0.30–0.55 m` `w`/`s` steps on charged pack).
+
 ### Entry 23 — Per-Sensor Hardware Health Bitmask (`0x49/0x00` Check) in SHM, Dashboard & MSPv2 OpFlow Quality (2026-12-26)
 - **Files / Config Modified:**
   - [`core/shared_memory_manager.py`](file:///home/rodion/projects/drone-control-center/core/shared_memory_manager.py) (`SENSOR_SHM_FLOATS = 10`, `SENSOR_SHM_BYTES = 80`, `SENSOR_HEALTH_DOWN_TOF`, `SENSOR_HEALTH_FRONT_TOF`, `SENSOR_HEALTH_OPFLOW`, `SENSOR_HEALTH_ALL`)
@@ -565,6 +577,18 @@ When reading [`logs/inference.log`](file:///home/rodion/projects/drone-control-c
   - Added 1 Hz `MSP_ANALOG` battery polling in `drone-fc` broadcast over non-blocking ZMQ `tcp://127.0.0.1:5557` and logged in `FC_DBG`.
   - Added live 4S battery readout (`V` + `V/cell`) and warnings (`LOW < 14.80 V / 3.70 V/c`, `CRITICAL < 14.00 V / 3.50 V/c`, `HIGH > 17.20 V`) to `dashboard.py`.
 - **Validation Status:** Local unit tests passed (`46/46 OK`); awaiting on-device Raspberry Pi verification of battery readout and Stage 1A re-test on a charged pack.
+
+### Entry 26 — Stage 1A Vertical Z-Loop Damping Polish (`Kp=9.0, Kd=2.7`, `±100 PWM`) (2026-12-26)
+- **Files / Config Modified:**
+  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py) (`throttle_pid` `Kp=9.0, Kd=2.7`, `max_climb_correction=100.0`, `max_descent_correction=-100.0`)
+  - [`tests/test_inference_altitude.py`](file:///home/rodion/projects/drone-control-center/tests/test_inference_altitude.py) (updated lead-braking & bounds assertions/comments)
+  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) & [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
+- **Stage 1A Flight Telemetry (`2026-12-26 18:10:15–18:10:47`, `31.7 s` airborne, `941` frames — [`logs/inference.log`](file:///home/rodion/projects/drone-control-center/logs/inference.log), [`logs/fc.log`](file:///home/rodion/projects/drone-control-center/logs/fc.log), [`logs/sensor.log`](file:///home/rodion/projects/drone-control-center/logs/sensor.log)):**
+  - **Tracking, Yaw & Sensor Wins:** `w`/`s` shifts tracked cleanly across `0.30 -> 0.54 -> 0.24 m` (locking `+0.30 m` at `0.307–0.318 m` with `97%` `RC[2]=1500`); IMU yaw (`att[2]`) held `70°–88°`; `h=7` on 100% of frames; `logs/sensor.log` = **0 bytes**; `sens=179`, `mode=21513`.
+  - **Findings:** (1) `Kp=14.0, Kd=3.5` (`+140/-120 PWM`) caused a `~2.4 s` initial vertical bounce (`0.25–0.50 m`) over `t=0–10 s` before settling; (2) live `vbat` revealed `16.30 -> 12.30 V` sag under `~22 A` hover draw on the Tattu 650 mAh 95C 4S pack; (3) `SURFACE` mode held a `~0.26–0.28 m` floor when commanded below `+0.15 m`.
+- **Adjustments Made:**
+  - Polishes `throttle_pid` to `Kp=9.0, Kd=2.7` (`0.30 s` lead time) and clamps to `±100 PWM` (`[1400, 1600]`) while keeping the `±2.5 / ±4.5 cm` arrival hysteresis.
+- **Validation Status:** Local unit tests passed (`46/46 OK`); awaiting on-device Raspberry Pi Stage 1A verification flight (`0.30–0.55 m` `w`/`s` steps on charged pack).
 
 ---
 
