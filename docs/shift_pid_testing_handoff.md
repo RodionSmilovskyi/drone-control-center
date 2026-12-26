@@ -507,6 +507,20 @@ When reading [`logs/inference.log`](file:///home/rodion/projects/drone-control-c
   - Extended `MSP_ATTITUDE` parsing in [`fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py) to include IMU yaw (`kinematics[:3]`) in `FC_DBG`.
 - **Validation Status:** Local unit tests passed (`44/44 OK`); awaiting on-device Raspberry Pi Stage 1A re-test (`a` -> `x` -> `w`/`s` -> `d`) and prop/tether check.
 
+### Entry 25 — Live 4S Battery Telemetry (`MSP_ANALOG` → ZMQ 5557) & Dashboard Low/Critical Voltage Warnings (2026-12-26)
+- **Files / Config Modified:**
+  - [`services/drone-fc/fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py) & [`services/drone-fc/fc_mock.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_mock.py) (`read_battery()` querying `MSP_ANALOG`)
+  - [`services/drone-fc/fc.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc.py) (1 Hz battery polling, non-blocking ZMQ PUB `tcp://127.0.0.1:5557` with `CONFLATE=1`, `vbat` appended to `FC_DBG`)
+  - [`dashboard.py`](file:///home/rodion/projects/drone-control-center/dashboard.py) (`evaluate_battery_status()`, ZMQ SUB `5557`, `Battery:` row in `Statuses`, border alerts, and `System Status` `LOW`/`CRITICAL` warnings)
+  - [`tests/test_fc_baro_msp.py`](file:///home/rodion/projects/drone-control-center/tests/test_fc_baro_msp.py) & [`tests/test_dashboard_controls.py`](file:///home/rodion/projects/drone-control-center/tests/test_dashboard_controls.py)
+  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) & [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
+- **Flight & Bench Evidence (`2026-12-26 17:51:19–17:51:36`):**
+  - `liftoff_thr` climbed to `1587 PWM` (up from `1550` fresh / `1565` prior flight), and sustained max-climb `RC[2]=1600–1640 PWM` ended in a sudden Rear-Left thrust collapse (`0.408 -> 0.064 m`, `att=[-8.1, -4.4, 190.0]`, `-166°` CCW spin) with `0`-byte `sensor.log` and `h=7`. Unloaded motor test in iNAV Configurator passed smoothly, pointing to 4S LiPo voltage sag under load (or prop slip).
+- **Adjustments Made:**
+  - Added 1 Hz `MSP_ANALOG` battery polling in `drone-fc` broadcast over non-blocking ZMQ `tcp://127.0.0.1:5557` and logged in `FC_DBG`.
+  - Added live 4S battery readout (`V` + `V/cell`) and warnings (`LOW < 14.80 V / 3.70 V/c`, `CRITICAL < 14.00 V / 3.50 V/c`, `HIGH > 17.20 V`) to `dashboard.py`.
+- **Validation Status:** Local unit tests passed (`46/46 OK`); awaiting on-device Raspberry Pi verification of battery readout and Stage 1A re-test on a charged pack.
+
 ### Entry 23 — Per-Sensor Hardware Health Bitmask (`0x49/0x00` Check) in SHM, Dashboard & MSPv2 OpFlow Quality (2026-12-26)
 - **Files / Config Modified:**
   - [`core/shared_memory_manager.py`](file:///home/rodion/projects/drone-control-center/core/shared_memory_manager.py) (`SENSOR_SHM_FLOATS = 10`, `SENSOR_SHM_BYTES = 80`, `SENSOR_HEALTH_DOWN_TOF`, `SENSOR_HEALTH_FRONT_TOF`, `SENSOR_HEALTH_OPFLOW`, `SENSOR_HEALTH_ALL`)
@@ -537,6 +551,20 @@ When reading [`logs/inference.log`](file:///home/rodion/projects/drone-control-c
   - Raised `throttle_pid` to `Kp=14.0, Kd=3.5` (`0.25 s` lead time) and vertical clamps to `+140 / -120 PWM` (`[1380, 1640]`) in [`flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py), and replaced the single `±4 cm` band with `±2.5 cm` enter / `±4.5 cm` exit hysteresis (cleared on `desired_alt_norm` change).
   - Extended `MSP_ATTITUDE` parsing in [`fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py) to include IMU yaw (`kinematics[:3]`) in `FC_DBG`.
 - **Validation Status:** Local unit tests passed (`44/44 OK`); awaiting on-device Raspberry Pi Stage 1A re-test (`a` -> `x` -> `w`/`s` -> `d`) and prop/tether check.
+
+### Entry 25 — Live 4S Battery Telemetry (`MSP_ANALOG` → ZMQ 5557) & Dashboard Low/Critical Voltage Warnings (2026-12-26)
+- **Files / Config Modified:**
+  - [`services/drone-fc/fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py) & [`services/drone-fc/fc_mock.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_mock.py) (`read_battery()` querying `MSP_ANALOG`)
+  - [`services/drone-fc/fc.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc.py) (1 Hz battery polling, non-blocking ZMQ PUB `tcp://127.0.0.1:5557` with `CONFLATE=1`, `vbat` appended to `FC_DBG`)
+  - [`dashboard.py`](file:///home/rodion/projects/drone-control-center/dashboard.py) (`evaluate_battery_status()`, ZMQ SUB `5557`, `Battery:` row in `Statuses`, border alerts, and `System Status` `LOW`/`CRITICAL` warnings)
+  - [`tests/test_fc_baro_msp.py`](file:///home/rodion/projects/drone-control-center/tests/test_fc_baro_msp.py) & [`tests/test_dashboard_controls.py`](file:///home/rodion/projects/drone-control-center/tests/test_dashboard_controls.py)
+  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) & [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
+- **Flight & Bench Evidence (`2026-12-26 17:51:19–17:51:36`):**
+  - `liftoff_thr` climbed to `1587 PWM` (up from `1550` fresh / `1565` prior flight), and sustained max-climb `RC[2]=1600–1640 PWM` ended in a sudden Rear-Left thrust collapse (`0.408 -> 0.064 m`, `att=[-8.1, -4.4, 190.0]`, `-166°` CCW spin) with `0`-byte `sensor.log` and `h=7`. Unloaded motor test in iNAV Configurator passed smoothly, pointing to 4S LiPo voltage sag under load (or prop slip).
+- **Adjustments Made:**
+  - Added 1 Hz `MSP_ANALOG` battery polling in `drone-fc` broadcast over non-blocking ZMQ `tcp://127.0.0.1:5557` and logged in `FC_DBG`.
+  - Added live 4S battery readout (`V` + `V/cell`) and warnings (`LOW < 14.80 V / 3.70 V/c`, `CRITICAL < 14.00 V / 3.50 V/c`, `HIGH > 17.20 V`) to `dashboard.py`.
+- **Validation Status:** Local unit tests passed (`46/46 OK`); awaiting on-device Raspberry Pi verification of battery readout and Stage 1A re-test on a charged pack.
 
 ---
 

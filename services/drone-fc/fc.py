@@ -2,6 +2,7 @@ import os
 import time
 import sys
 import signal
+import json
 import numpy as np
 import zmq
 import logging
@@ -68,6 +69,8 @@ def main():
     last_sent_alt = 0.0
     last_shm_reopen_time = 0.0
     last_debug_log_time = 0.0
+    last_battery_poll_time = 0.0
+    last_vbat = None
     
     # ZMQ Setup to receive RC commands from drone-inference
     context = zmq.Context()
@@ -75,6 +78,11 @@ def main():
     rc_sub.setsockopt(zmq.CONFLATE, 1)  # Always get the latest command
     rc_sub.connect("tcp://127.0.0.1:5556")
     rc_sub.setsockopt_string(zmq.SUBSCRIBE, "")
+
+    # ZMQ PUB for lightweight FC telemetry (e.g. battery voltage) to dashboard
+    telem_pub = context.socket(zmq.PUB)
+    telem_pub.setsockopt(zmq.CONFLATE, 1)
+    telem_pub.bind("tcp://127.0.0.1:5557")
 
     def shutdown_handler(signum, frame):
         logger.info(f"Caught signal {signum}, shutting down...")
@@ -85,6 +93,7 @@ def main():
         if hb_shm_mgr:
             hb_shm_mgr.close()
         rc_sub.close()
+        telem_pub.close()
         context.term()
         sys.exit(0)
 
@@ -150,15 +159,32 @@ def main():
                     sensor_shm_mgr.close()
                     sensor_shm_mgr = None
 
-            # 2c. Log iNAV NAV_STATUS, DEBUG_FLOW, ATTITUDE, STATUS_EX, and ALTITUDE at 5 Hz while armed
+            # 2c. Poll battery voltage at 1 Hz (armed & disarmed) and publish over ZMQ 5557
+            if hasattr(provider, "read_battery"):
+                now_bat = time.time()
+                if now_bat - last_battery_poll_time >= 1.0:
+                    last_battery_poll_time = now_bat
+                    vbat = provider.read_battery()
+                    if vbat is not None:
+                        last_vbat = vbat
+                        try:
+                            telem_pub.send_string(
+                                json.dumps({"vbat": vbat, "ts": now_bat}),
+                                flags=zmq.NOBLOCK,
+                            )
+                        except zmq.Again:
+                            pass
+
+            # 2d. Log iNAV NAV_STATUS, DEBUG_FLOW, ATTITUDE, STATUS_EX, and ALTITUDE at 5 Hz while armed
             if rc_commands[4] > 1500 and hasattr(provider, "read_flight_debug"):
                 now_dbg = time.time()
                 if now_dbg - last_debug_log_time >= 0.2:
                     last_debug_log_time = now_dbg
                     nav, dbg, att, sens, mode, fc_alt = provider.read_flight_debug()
                     shm_age = (now_dbg - last_sensor_ts) if last_sensor_ts > 0 else -1.0
+                    vbat_str = f"{last_vbat:.2f}V" if last_vbat is not None else "N/A"
                     logger.info(
-                        f"FC_DBG: nav={nav} | dbg={dbg} | att={att} | sens={sens} | mode={mode} | fc_alt={fc_alt:.2f} | aux2={rc_commands[5]} | alt={last_sent_alt:.3f} | age={shm_age:.2f}s"
+                        f"FC_DBG: nav={nav} | dbg={dbg} | att={att} | sens={sens} | mode={mode} | fc_alt={fc_alt:.2f} | aux2={rc_commands[5]} | alt={last_sent_alt:.3f} | age={shm_age:.2f}s | vbat={vbat_str}"
                     )
 
             # 3. Update heartbeat (Index 2)
@@ -187,6 +213,7 @@ def main():
         if hb_shm_mgr:
             hb_shm_mgr.close()
         rc_sub.close()
+        telem_pub.close()
         context.term()
 
 if __name__ == "__main__":

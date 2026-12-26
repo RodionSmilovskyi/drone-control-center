@@ -289,6 +289,21 @@ class FCReal:
             self.logger.debug(f"read_flight_debug MSP_ALTITUDE error: {e}")
         return nav_status, debug_vals, attitude, active_sensors, mode_mask, fc_alt
 
+    def read_battery(self):
+        """Reads pack voltage (Volts) via MSP_ANALOG, or returns None on error."""
+        if not self.board:
+            return None
+        try:
+            analog_code = MSPy.MSPCodes.get('MSP_ANALOG', 110)
+            if self.board.send_RAW_msg(analog_code, data=[]):
+                self.board.process_recv_data(self.board.receive_msg())
+                voltage = getattr(self.board, 'ANALOG', {}).get('voltage')
+                if voltage is not None:
+                    return round(float(voltage), 2)
+        except Exception as e:
+            self.logger.debug(f"read_battery MSP_ANALOG error: {e}")
+        return None
+
     def close(self):
         """Closes the connection to the flight controller with safe disarm."""
         if hasattr(self, 'board') and self.board:

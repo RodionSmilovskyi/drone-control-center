@@ -141,7 +141,7 @@ drone-control-center/
   - `MSP2_SENSOR_OPTICALFLOW` (`0x1F02`, `<Bii`): `quality = 0, 0, 0` if `obs[9]` indicates PMW3901 hardware is unhealthy (`0x00/0x00`), `quality = 255` with rounded `raw_dx`, `raw_dy` when `altitude_m >= MIN_OPFLOW_ALTITUDE_M` (`0.08m`) and `abs(raw_dx/raw_dy) <= MAX_OPFLOW_DELTA_PX` (`200`), or `quality = 255, 0, 0` below `0.08m` or on SPI spikes to suppress PMW3901 floor glare and SPI glitches while keeping `OPFLOW` healthy for arming.
   - `MSP2_SENSOR_BARO` (`0x1F05`, `<BIfh`): `instance = 0`, monotonic `timeMs`, ISA pressure (Pascals) from `altitude_m` via `altitude_to_pressure_pa()`, and `temp = 2500` (25.00 °C), replacing the drifting onboard `DPS310` barometer (`baro_hardware = MSP`).
   - Sent fire-and-forget via `send_RAW_msg` without `receive_msg()` because iNAV returns `MSP_RESULT_NO_REPLY` for `0x1F00..0x1FFF` sensor injection commands.
-  - **Armed Telemetry (`FC_DBG`):** While armed (`aux1 > 1500`), `drone-fc` polls `MSP_NAV_STATUS`, `MSP_DEBUG`, `MSP_ATTITUDE` (`roll, pitch, yaw`), `MSP_STATUS_EX` (`activeSensors`, `mode`), and `MSP_ALTITUDE` (`fc_alt`) at 5 Hz via `read_flight_debug()` and logs `FC_DBG: nav=... | dbg=... | att=... | sens=... | mode=... | fc_alt=... | aux2=... | alt=... | age=...s` to `logs/fc.log`.
+  - **Armed Telemetry (`FC_DBG`) & Battery Broadcast:** While armed (`aux1 > 1500`), `drone-fc` polls `MSP_NAV_STATUS`, `MSP_DEBUG`, `MSP_ATTITUDE` (`roll, pitch, yaw`), `MSP_STATUS_EX` (`activeSensors`, `mode`), and `MSP_ALTITUDE` (`fc_alt`) at 5 Hz via `read_flight_debug()` and logs `FC_DBG: nav=... | dbg=... | att=... | sens=... | mode=... | fc_alt=... | aux2=... | alt=... | age=...s | vbat=...` to `logs/fc.log`. Additionally, `drone-fc` polls `MSP_ANALOG` via `read_battery()` at 1 Hz (both armed and disarmed) and publishes `{"vbat": float, "ts": float}` over non-blocking ZMQ PUB `tcp://127.0.0.1:5557` (`CONFLATE=1`, `NOBLOCK`).
 - **Output:** Dispatches raw RC channels `send_RAW_RC`, streams MSPv2 sensor frames, and maintains connection alive to avoid flight controller failsafe timeouts.
 - **iNAV 9.1.0 Firmware Configuration (`SPEEDYBEEF405MINI`, backup in [`docs/inav_9.1.0_diff_all.txt`](file:///home/rodion/projects/drone-control-center/docs/inav_9.1.0_diff_all.txt)):**
   - Uses `motor_pwm_protocol = MULTISHOT` (avoiding the `TIM3`/`TIM4` `DSHOT300` DMA conflict), `motorstop_on_low = OFF`, and `throttle_idle = 15` (15% = `1150 PWM` idle, exceeding the 4-in-1 ESC's `~1130–1150 PWM` startup threshold while `armed` mode keeps `rc_throttle = 900` below `min_check` so arming succeeds).
@@ -164,10 +164,10 @@ A terminal user interface implemented with **Rich**:
   - `c`: Center / Hold XY (reset `desired_shift_x` and `desired_shift_y` to `0.0` for immediate `1500 PWM` `NAV POSHOLD` active brake)
   - `q`: Graceful shutdown
 - **Live Panels:**
-  - **Statuses:** Real-time health monitoring of all 3 microservices (`Ok` / `Degraded` / `Fail`) based on shared memory heartbeat threshold (< 1.0s) plus per-sensor hardware sub-rows (`Down ToF`, `Front ToF`, `OpFlow (0x49)`) from `obs[9]`.
+  - **Statuses:** Real-time health monitoring of all 3 microservices (`Ok` / `Degraded` / `Fail`) based on shared memory heartbeat threshold (< 1.0s), per-sensor hardware sub-rows (`Down ToF`, `Front ToF`, `OpFlow (0x49)`) from `obs[9]`, and live 4S battery voltage (`V` + `V/cell`) received over non-blocking ZMQ SUB `tcp://127.0.0.1:5557` with `LOW` (`< 14.8 V` / `< 3.70 V/c`) and `CRITICAL` (`< 14.0 V` / `< 3.50 V/c`) status colors and warnings.
   - **Live Sensor Data:** Altitude, X/Y drift, normalized velocity, and heartbeat latency.
   - **RC Commands:** Active pulse-width values dispatched to the flight controller.
-  - **System Status:** Prominently displays current flight mode (`DISARMED`, `ARMED`, `AI`), active vertical shift (`Shift Z: +X.XXX (+X.XXm)`), horizontal shift targets (`Shift X/Y: +0.00, +0.00`), and RC pulse summary.
+  - **System Status:** Prominently displays current flight mode (`DISARMED`, `ARMED`, `AI`), active vertical shift (`Shift Z: +X.XXX (+X.XXm)`), horizontal shift targets (`Shift X/Y: +0.00, +0.00`), RC pulse summary, and active low/critical battery warnings.
 
 ---
 

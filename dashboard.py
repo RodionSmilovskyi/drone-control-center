@@ -41,6 +41,13 @@ desired_shift_x = 0.0
 desired_shift_y = 0.0
 mode_lock = threading.Lock()
 
+BATTERY_CELLS = 4
+BATTERY_MIN_CONNECTED_V = 5.0
+BATTERY_LOW_CELL_V = 3.70   # 14.80 V for 4S
+BATTERY_CRIT_CELL_V = 3.50  # 14.00 V for 4S
+BATTERY_MAX_CELL_V = 4.30   # 17.20 V for 4S
+BATTERY_STALE_SEC = 3.5
+
 def publish_mode_cmd(pub_socket):
     """Sends current flight mode and desired 3D shifts via non-blocking ZMQ."""
     payload = json.dumps({
@@ -87,8 +94,80 @@ def evaluate_sensor_health(heartbeats: np.ndarray, sensor_data: np.ndarray, now:
     }
 
 
-def get_status_table(heartbeats: np.ndarray, sensor_data: np.ndarray = None) -> Table:
+def evaluate_battery_status(
+    vbat,
+    vbat_ts: float,
+    now: float = None,
+    cells: int = BATTERY_CELLS,
+) -> dict:
+    """Evaluates 4S battery voltage health, per-cell readout, and warning message."""
+    if now is None:
+        now = time.time()
+    if vbat is None or vbat_ts <= 0.0 or (now - vbat_ts) > BATTERY_STALE_SEC:
+        return {
+            "state": "stale",
+            "vbat": None,
+            "per_cell": None,
+            "label": "N/A",
+            "style": "dim",
+            "warning": "",
+        }
+    if vbat < BATTERY_MIN_CONNECTED_V:
+        return {
+            "state": "usb",
+            "vbat": float(vbat),
+            "per_cell": None,
+            "label": f"USB / No LiPo ({vbat:.1f}V)",
+            "style": "dim",
+            "warning": "",
+        }
+
+    per_cell = float(vbat) / float(cells)
+    if per_cell > BATTERY_MAX_CELL_V:
+        return {
+            "state": "high",
+            "vbat": float(vbat),
+            "per_cell": per_cell,
+            "label": f"{vbat:.2f}V ({per_cell:.2f}V/c) HIGH!",
+            "style": "bold red",
+            "warning": "BATTERY VOLTAGE TOO HIGH!",
+        }
+    if per_cell < BATTERY_CRIT_CELL_V:
+        return {
+            "state": "critical",
+            "vbat": float(vbat),
+            "per_cell": per_cell,
+            "label": f"{vbat:.2f}V ({per_cell:.2f}V/c) CRIT!",
+            "style": "bold red",
+            "warning": "CRITICAL BATTERY — DISARM / LAND NOW!",
+        }
+    if per_cell < BATTERY_LOW_CELL_V:
+        return {
+            "state": "low",
+            "vbat": float(vbat),
+            "per_cell": per_cell,
+            "label": f"{vbat:.2f}V ({per_cell:.2f}V/c) LOW",
+            "style": "bold yellow",
+            "warning": "LOW BATTERY — LAND / RECHARGE SOON",
+        }
+    return {
+        "state": "ok",
+        "vbat": float(vbat),
+        "per_cell": per_cell,
+        "label": f"{vbat:.2f}V ({per_cell:.2f}V/c) Ok",
+        "style": "bold green",
+        "warning": "",
+    }
+
+
+def get_status_table(
+    heartbeats: np.ndarray,
+    sensor_data: np.ndarray = None,
+    battery_status: dict = None,
+) -> Table:
     """Creates the status block with dynamic health for all core services and sensors."""
+    if battery_status is None:
+        battery_status = evaluate_battery_status(None, 0.0)
     table = Table.grid(padding=(0, 1))
     table.add_column(style="bold white")
     table.add_column()
@@ -120,6 +199,8 @@ def get_status_table(heartbeats: np.ndarray, sensor_data: np.ndarray = None) -> 
     ):
         text, style = get_status_style(hb)
         table.add_row(label, f"[{style}]{text}[/{style}]")
+
+    table.add_row("Battery:", f"[{battery_status['style']}]{battery_status['label']}[/{battery_status['style']}]")
 
     return table
 
@@ -161,6 +242,7 @@ def get_mode_panel(
     shift_z: float,
     shift_x: float = 0.0,
     shift_y: float = 0.0,
+    battery_status: dict = None,
 ) -> Panel:
     """Creates a panel displaying the current operating mode, desired 3D shifts, and RC summary."""
     mode_colors = {
@@ -176,7 +258,10 @@ def get_mode_panel(
     rc_summary = Text(f"\nRC: {rc_commands[:4]}", style="dim")
     keys_legend = Text("\n[a]Arm [d]Disarm [x]AI [q]Quit\n[w/s]Z±5cm [i/k/j/l]XY±5cm [c]HoldXY", style="dim")
     
-    content = Text.assemble("\n", mode_text, "\n", shift_z_text, shift_xy_text, "\n", rc_summary, "\n", keys_legend)
+    parts = ["\n", mode_text, "\n", shift_z_text, shift_xy_text, "\n", rc_summary, "\n", keys_legend]
+    if battery_status and battery_status.get("warning"):
+        parts.extend(["\n", Text(f"\n! {battery_status['warning']}", style=battery_status["style"])])
+    content = Text.assemble(*parts)
     
     return Panel(content, title="[bold]System Status[/bold]", border_style=color.split()[-1], title_align="center")
 
@@ -189,6 +274,7 @@ def generate_dashboard(
     shift_x: float = 0.0,
     shift_y: float = 0.0,
     is_exiting: bool = False,
+    battery_status: dict = None,
 ) -> Panel:
     """Generates the full dashboard panel."""
     if is_exiting:
@@ -199,28 +285,37 @@ def generate_dashboard(
             expand=True
         )
 
-    status_table = get_status_table(heartbeats, sensor_data)
+    if battery_status is None:
+        battery_status = evaluate_battery_status(None, 0.0)
+
+    status_table = get_status_table(heartbeats, sensor_data, battery_status=battery_status)
     sensor_table = get_sensor_table(sensor_data)
     rc_table = get_rc_table(rc_commands)
-    mode_panel = get_mode_panel(mode, rc_commands, shift_z, shift_x, shift_y)
+    mode_panel = get_mode_panel(mode, rc_commands, shift_z, shift_x, shift_y, battery_status=battery_status)
     
     now = time.time()
     health = evaluate_sensor_health(heartbeats, sensor_data, now=now)
     system_ok = health["all_sensors_ok"] and \
                 (heartbeats[1] > 0 and (now - heartbeats[1]) < 1.0) and \
                 (heartbeats[2] > 0 and (now - heartbeats[2]) < 1.0)
+    if not system_ok or battery_status["state"] in ("critical", "high"):
+        status_border = "red"
+    elif battery_status["state"] == "low":
+        status_border = "yellow"
+    else:
+        status_border = "green"
     
     status_block = Panel(
         status_table,
         title="[bold]Statuses[/bold]",
-        border_style="green" if system_ok else "red",
+        border_style=status_border,
         expand=False
     )
     
     # Create a layout for the internal content
     inner_layout = Layout()
     inner_layout.split_row(
-        Layout(status_block, size=35),
+        Layout(status_block, size=40),
         Layout(mode_panel, name="center"),
         Layout(Panel(rc_table, border_style="yellow"), name="rc"),
         Layout(Panel(sensor_table, border_style="cyan"), name="right")
@@ -353,6 +448,12 @@ def main():
     rc_sub.connect("tcp://127.0.0.1:5556")
     rc_sub.setsockopt_string(zmq.SUBSCRIBE, "")
 
+    # SUB to drone-fc for battery voltage telemetry
+    telem_sub = zmq_context.socket(zmq.SUB)
+    telem_sub.setsockopt(zmq.CONFLATE, 1)
+    telem_sub.connect("tcp://127.0.0.1:5557")
+    telem_sub.setsockopt_string(zmq.SUBSCRIBE, "")
+
     shm_name = "drone_sensor_data"
     shm_size = SENSOR_SHM_BYTES
     
@@ -363,6 +464,8 @@ def main():
     sensor_data = np.zeros(SENSOR_SHM_FLOATS, dtype=np.float64)
     heartbeats = np.zeros(3, dtype=np.float64)
     rc_commands = [1000, 1000, 1000, 1000, 1000, 1000]
+    battery_vbat = None
+    battery_ts = 0.0
 
     # Save terminal settings to restore later
     old_settings = termios.tcgetattr(sys.stdin)
@@ -384,12 +487,21 @@ def main():
             try:
                 global shutting_down
                 while not shutting_down:
-                    # 1. Non-blocking read RC commands
+                    # 1. Non-blocking read RC commands and FC battery telemetry
                     try:
                         new_rc = rc_sub.recv_pyobj(flags=zmq.NOBLOCK)
                         if new_rc:
                             rc_commands = new_rc
                     except zmq.Again:
+                        pass
+
+                    try:
+                        telem_msg = telem_sub.recv_string(flags=zmq.NOBLOCK)
+                        telem_data = json.loads(telem_msg)
+                        if "vbat" in telem_data:
+                            battery_vbat = float(telem_data["vbat"])
+                            battery_ts = float(telem_data.get("ts", time.time()))
+                    except (zmq.Again, Exception):
                         pass
 
                     # 2. Always try to connect if we don't have a manager
@@ -429,8 +541,9 @@ def main():
                                 hb_shm_mgr.close()
                             hb_shm_mgr = None
                     
+                    battery_status = evaluate_battery_status(battery_vbat, battery_ts)
                     with mode_lock:
-                        live.update(generate_dashboard(sensor_data, heartbeats, current_mode, rc_commands, desired_shift_z, desired_shift_x, desired_shift_y))
+                        live.update(generate_dashboard(sensor_data, heartbeats, current_mode, rc_commands, desired_shift_z, desired_shift_x, desired_shift_y, battery_status=battery_status))
                     time.sleep(0.1)
                 
                 # Show shutdown message
@@ -449,6 +562,7 @@ def main():
         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_settings)
         pub_socket.close()
         rc_sub.close()
+        telem_sub.close()
         zmq_context.term()
     
     console.print("[bold green]Dashboard exited gracefully.[/]")

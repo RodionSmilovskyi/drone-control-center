@@ -121,6 +121,37 @@ class TestDashboardControls(unittest.TestCase):
         self.assertFalse(h_fail["all_sensors_ok"])
         self.assertEqual(h_fail["sensors_label"], "Fail")
 
+    def test_evaluate_battery_status_thresholds_and_stale(self):
+        now = 1000.0
+        ok = dashboard.evaluate_battery_status(16.1, now - 0.5, now=now)
+        self.assertEqual(ok["state"], "ok")
+        self.assertEqual(ok["style"], "bold green")
+        self.assertEqual(ok["warning"], "")
+        self.assertIn("16.10V", ok["label"])
+
+        low = dashboard.evaluate_battery_status(14.5, now - 0.5, now=now)
+        self.assertEqual(low["state"], "low")
+        self.assertEqual(low["style"], "bold yellow")
+        self.assertIn("LOW BATTERY", low["warning"])
+
+        crit = dashboard.evaluate_battery_status(13.7, now - 0.5, now=now)
+        self.assertEqual(crit["state"], "critical")
+        self.assertEqual(crit["style"], "bold red")
+        self.assertIn("CRITICAL BATTERY", crit["warning"])
+
+        high = dashboard.evaluate_battery_status(17.5, now - 0.5, now=now)
+        self.assertEqual(high["state"], "high")
+        self.assertEqual(high["style"], "bold red")
+        self.assertIn("TOO HIGH", high["warning"])
+
+        usb = dashboard.evaluate_battery_status(0.0, now - 0.5, now=now)
+        self.assertEqual(usb["state"], "usb")
+        self.assertEqual(usb["warning"], "")
+
+        stale = dashboard.evaluate_battery_status(16.1, now - 4.0, now=now)
+        self.assertEqual(stale["state"], "stale")
+        self.assertEqual(stale["label"], "N/A")
+
 
 if __name__ == "__main__":
     unittest.main()

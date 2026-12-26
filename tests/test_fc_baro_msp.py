@@ -182,6 +182,20 @@ class TestFCBaroMSP(unittest.TestCase):
         fc.board = None
         self.assertEqual(fc.read_flight_debug(), ([], [], [], 0, 0, 0.0))
 
+    def test_read_battery_returns_voltage_or_none_on_error(self):
+        fc = self._make_fc()
+        fc.board.send_RAW_msg.return_value = True
+        fc.board.ANALOG = {"voltage": 15.423}
+        with patch.object(fc_real.MSPy, "MSPCodes", {"MSP_ANALOG": 110}):
+            self.assertEqual(fc.read_battery(), 15.42)
+
+        fc.board.send_RAW_msg.side_effect = RuntimeError("serial hiccup")
+        with patch.object(fc_real.MSPy, "MSPCodes", {"MSP_ANALOG": 110}):
+            self.assertIsNone(fc.read_battery())
+
+        fc.board = None
+        self.assertIsNone(fc.read_battery())
+
     def test_is_sensor_shm_stale(self):
         now = 1000.0
         self.assertTrue(fc.is_sensor_shm_stale(0.0, now))

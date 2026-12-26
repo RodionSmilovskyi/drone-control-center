@@ -13,3 +13,7 @@ class FCMock:
     def send_sensors(self, altitude_m: float, raw_dx: float, raw_dy: float, opflow_healthy: bool = True):
         """No-op mock sensor forwarding for WSL mode."""
         pass
+
+    def read_battery(self) -> float:
+        """Returns a simulated healthy 4S pack voltage for WSL mode."""
+        return 15.8
