@@ -44,7 +44,7 @@ The **Drone Control Center** runs on a **Raspberry Pi Zero 2 W** (512 MB RAM, `D
 
 | Component / Axis | Attribute | Gains / Parameters | Neutral (`0 m/s`) | Deadband Offset | Arrival Tolerance | Command Bounds (PWM) |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
-| **Vertical (Z)** | `throttle_pid` | `Kp=5.5, Ki=0.0, Kd=1.6, d_alpha=0.4` | `1500` | `inav_thr_deadband = 20.0` | `±4 cm` unconditional (plus anti-reversal clamp outside band) | `[-60, +120]` (`[1440, 1620]`, hard `[1350, 1700]`) |
+| **Vertical (Z)** | `throttle_pid` | `Kp=14.0, Ki=0.0, Kd=3.5, d_alpha=0.4` | `1500` | `inav_thr_deadband = 20.0` | `±2.5 cm` enter / `±4.5 cm` exit hysteresis (reset on target change, plus anti-reversal clamp) | `[-120, +140]` (`[1380, 1640]`, hard `[1350, 1700]`) |
 | **Roll (X)** | `roll_pid` | `Kp=4.0, Ki=0.0, Kd=0.8, d_alpha=0.4` | `1500` | `inav_rp_deadband = 10.0` | `desired_shift_x == 0` or `0.030` (`3 cm`) + anti-reversal | `±150` (`[1350, 1650]`), `1500` below `0.050 m` & stationary (re-anchors `ref_shift_x`) |
 | **Pitch (Y)** | `pitch_pid` | `Kp=4.0, Ki=0.0, Kd=0.8, d_alpha=0.4` | `1500` | `inav_rp_deadband = 10.0` | `desired_shift_y == 0` or `0.030` (`3 cm`) + anti-reversal | `±150` (`[1350, 1650]`), `1500` below `0.050 m` & stationary (re-anchors `ref_shift_y`) |
 | **Yaw** | `yaw_pid` | `Kp=0.5, Ki=0.0, Kd=0.1` | `1500` | `—` | `—` | `±50` (`[1450, 1550]`) |
@@ -491,6 +491,22 @@ When reading [`logs/inference.log`](file:///home/rodion/projects/drone-control-c
   - Added `_read_flow_diagnostics()` and an airborne stall watchdog (`AIRBORNE_FLOW_STALL_TIMEOUTS = 16` consecutive `RuntimeError` timeouts while `altitude >= 0.08 m`) that logs `id`/`squal`/`raw_sum` to `logs/sensor.log` and auto-reinitializes PMW3901, plus 1 Hz rate-limited logging for unexpected SPI errors.
 - **Validation Status:** Local unit tests passed; awaiting on-device Raspberry Pi verification.
 
+### Entry 24 — Stage 1A Vertical Shift Authority (`Kp=14.0, Kd=3.5`, `+140/-120 PWM`), Arrival Hysteresis (`±2.5 / ±4.5 cm`) & `FC_DBG` IMU Yaw Logging (2026-12-26)
+- **Files / Config Modified:**
+  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py) (`throttle_pid` `Kp=14.0, Kd=3.5`, `max_climb_correction=140.0`, `max_descent_correction=-120.0`, Schmitt-trigger arrival hysteresis `alt_arrival_tol_norm = 0.025 / 3.0` enter / `alt_hold_exit_tol_norm = 0.045 / 3.0` exit with reset on target change)
+  - [`services/drone-fc/fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py) (`read_flight_debug()` extended `kinematics[:3]` to log IMU yaw in `att=[roll, pitch, yaw]`)
+  - [`tests/test_inference_altitude.py`](file:///home/rodion/projects/drone-control-center/tests/test_inference_altitude.py) (`test_vertical_arrival_hysteresis_and_setpoint_change_reset` added; bounds/lead comments updated)
+  - [`tests/test_fc_baro_msp.py`](file:///home/rodion/projects/drone-control-center/tests/test_fc_baro_msp.py) (`test_read_flight_debug_returns_nav_dbg_att_status_and_alt` updated for 3-element `att`)
+  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) & [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
+- **Stage 1A Flight Telemetry (`2026-12-26 17:37:27–17:37:49`, `21.86 s` airborne, `650` frames — [`logs/inference.log`](file:///home/rodion/projects/drone-control-center/logs/inference.log), [`logs/fc.log`](file:///home/rodion/projects/drone-control-center/logs/fc.log), [`logs/sensor.log`](file:///home/rodion/projects/drone-control-center/logs/sensor.log)):**
+  - **Hardware & Lock Wins:** `obs[9] (h) = 7` on `650/650` frames, `logs/sensor.log` = **0 bytes**, `sens=179`, `mode=21513`, `age <= 0.04 s`, `RC[0]=1500, RC[1]=1500` with `dbg[2..3]` locked in `[-6..+1, 0..+4]`.
+  - **Sluggish Climbs & Stalled Descent:** Soft takeoff completed at `0.060 m` (`liftoff_thr=1565 PWM`, crest `0.581 m`). Upward `w` taps (`+0.45 m`, `+0.50 m`) only commanded `RC[2]=1535–1548` (`~+2.5 cm/s` under `nav_mc_manual_climb_rate = 60`, `alt_hold_deadband = 20`). Downward `s` taps (`+0.40 m`, `+0.35 m`, target `0.356 m`) stalled at `0.386–0.474 m` (`RC[2]=1456–1474`, `-0.8..-3.0 cm/s`) because `Kp=5.5` / `max_descent_correction=-60` was too weak and the single-threshold `±4 cm` arrival band chattered `1500 <-> 1460` at the `0.396 m` edge.
+  - **Yaw Observation:** `RC[3]` was strictly `1500`, and `nav[5..6]` (`getHeadingHoldTarget()`) stayed `349°–350°` for the first 11 s, then rotated `-154°` CCW (`345° -> 191°`) during the `t=14–22 s` descent oscillation pulses.
+- **Adjustments Made:**
+  - Raised `throttle_pid` to `Kp=14.0, Kd=3.5` (`0.25 s` lead time) and vertical clamps to `+140 / -120 PWM` (`[1380, 1640]`) in [`flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py), and replaced the single `±4 cm` band with `±2.5 cm` enter / `±4.5 cm` exit hysteresis (cleared on `desired_alt_norm` change).
+  - Extended `MSP_ATTITUDE` parsing in [`fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py) to include IMU yaw (`kinematics[:3]`) in `FC_DBG`.
+- **Validation Status:** Local unit tests passed (`44/44 OK`); awaiting on-device Raspberry Pi Stage 1A re-test (`a` -> `x` -> `w`/`s` -> `d`) and prop/tether check.
+
 ### Entry 23 — Per-Sensor Hardware Health Bitmask (`0x49/0x00` Check) in SHM, Dashboard & MSPv2 OpFlow Quality (2026-12-26)
 - **Files / Config Modified:**
   - [`core/shared_memory_manager.py`](file:///home/rodion/projects/drone-control-center/core/shared_memory_manager.py) (`SENSOR_SHM_FLOATS = 10`, `SENSOR_SHM_BYTES = 80`, `SENSOR_HEALTH_DOWN_TOF`, `SENSOR_HEALTH_FRONT_TOF`, `SENSOR_HEALTH_OPFLOW`, `SENSOR_HEALTH_ALL`)
@@ -505,6 +521,22 @@ When reading [`logs/inference.log`](file:///home/rodion/projects/drone-control-c
   - Added `_close_flow()` in `sensor_real.py` to release `pmw3901`'s SPI and GPIO CS handles before re-init, preventing `[Errno 16] Device or resource busy` during automatic recovery.
   - Updated `fc.py` / `fc_real.py` to send `quality = 0` in `MSP2_SENSOR_OPTICALFLOW` whenever `SENSOR_HEALTH_OPFLOW` is cleared.
 - **Validation Status:** Local unit tests passed; awaiting on-device Raspberry Pi verification.
+
+### Entry 24 — Stage 1A Vertical Shift Authority (`Kp=14.0, Kd=3.5`, `+140/-120 PWM`), Arrival Hysteresis (`±2.5 / ±4.5 cm`) & `FC_DBG` IMU Yaw Logging (2026-12-26)
+- **Files / Config Modified:**
+  - [`services/drone-inference/flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py) (`throttle_pid` `Kp=14.0, Kd=3.5`, `max_climb_correction=140.0`, `max_descent_correction=-120.0`, Schmitt-trigger arrival hysteresis `alt_arrival_tol_norm = 0.025 / 3.0` enter / `alt_hold_exit_tol_norm = 0.045 / 3.0` exit with reset on target change)
+  - [`services/drone-fc/fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py) (`read_flight_debug()` extended `kinematics[:3]` to log IMU yaw in `att=[roll, pitch, yaw]`)
+  - [`tests/test_inference_altitude.py`](file:///home/rodion/projects/drone-control-center/tests/test_inference_altitude.py) (`test_vertical_arrival_hysteresis_and_setpoint_change_reset` added; bounds/lead comments updated)
+  - [`tests/test_fc_baro_msp.py`](file:///home/rodion/projects/drone-control-center/tests/test_fc_baro_msp.py) (`test_read_flight_debug_returns_nav_dbg_att_status_and_alt` updated for 3-element `att`)
+  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) & [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
+- **Stage 1A Flight Telemetry (`2026-12-26 17:37:27–17:37:49`, `21.86 s` airborne, `650` frames — [`logs/inference.log`](file:///home/rodion/projects/drone-control-center/logs/inference.log), [`logs/fc.log`](file:///home/rodion/projects/drone-control-center/logs/fc.log), [`logs/sensor.log`](file:///home/rodion/projects/drone-control-center/logs/sensor.log)):**
+  - **Hardware & Lock Wins:** `obs[9] (h) = 7` on `650/650` frames, `logs/sensor.log` = **0 bytes**, `sens=179`, `mode=21513`, `age <= 0.04 s`, `RC[0]=1500, RC[1]=1500` with `dbg[2..3]` locked in `[-6..+1, 0..+4]`.
+  - **Sluggish Climbs & Stalled Descent:** Soft takeoff completed at `0.060 m` (`liftoff_thr=1565 PWM`, crest `0.581 m`). Upward `w` taps (`+0.45 m`, `+0.50 m`) only commanded `RC[2]=1535–1548` (`~+2.5 cm/s` under `nav_mc_manual_climb_rate = 60`, `alt_hold_deadband = 20`). Downward `s` taps (`+0.40 m`, `+0.35 m`, target `0.356 m`) stalled at `0.386–0.474 m` (`RC[2]=1456–1474`, `-0.8..-3.0 cm/s`) because `Kp=5.5` / `max_descent_correction=-60` was too weak and the single-threshold `±4 cm` arrival band chattered `1500 <-> 1460` at the `0.396 m` edge.
+  - **Yaw Observation:** `RC[3]` was strictly `1500`, and `nav[5..6]` (`getHeadingHoldTarget()`) stayed `349°–350°` for the first 11 s, then rotated `-154°` CCW (`345° -> 191°`) during the `t=14–22 s` descent oscillation pulses.
+- **Adjustments Made:**
+  - Raised `throttle_pid` to `Kp=14.0, Kd=3.5` (`0.25 s` lead time) and vertical clamps to `+140 / -120 PWM` (`[1380, 1640]`) in [`flight_controller.py`](file:///home/rodion/projects/drone-control-center/services/drone-inference/flight_controller.py), and replaced the single `±4 cm` band with `±2.5 cm` enter / `±4.5 cm` exit hysteresis (cleared on `desired_alt_norm` change).
+  - Extended `MSP_ATTITUDE` parsing in [`fc_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-fc/fc_real.py) to include IMU yaw (`kinematics[:3]`) in `FC_DBG`.
+- **Validation Status:** Local unit tests passed (`44/44 OK`); awaiting on-device Raspberry Pi Stage 1A re-test (`a` -> `x` -> `w`/`s` -> `d`) and prop/tether check.
 
 ---
 

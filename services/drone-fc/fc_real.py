@@ -271,7 +271,7 @@ class FCReal:
         try:
             if self.board.send_RAW_msg(MSPy.MSPCodes['MSP_ATTITUDE'], data=[]):
                 self.board.process_recv_data(self.board.receive_msg())
-                attitude = [round(float(v), 1) for v in self.board.SENSOR_DATA.get('kinematics', [])[:2]]
+                attitude = [round(float(v), 1) for v in self.board.SENSOR_DATA.get('kinematics', [])[:3]]
         except Exception as e:
             self.logger.debug(f"read_flight_debug MSP_ATTITUDE error: {e}")
         try:

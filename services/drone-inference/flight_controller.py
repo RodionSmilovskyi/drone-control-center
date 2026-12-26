@@ -12,7 +12,7 @@ class FlightController:
 
     def __init__(self):
         # Outer-loop PD velocity gains around iNAV NAV ALTHOLD / NAV POSHOLD
-        self.throttle_pid = PIDController(Kp=5.5, Ki=0.0, Kd=1.6, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
+        self.throttle_pid = PIDController(Kp=14.0, Ki=0.0, Kd=3.5, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
         self.roll_pid = PIDController(Kp=4.0, Ki=0.0, Kd=0.8, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
         self.pitch_pid = PIDController(Kp=4.0, Ki=0.0, Kd=0.8, integral_limit=0.2, integral_min=-0.2, d_alpha=0.4)
         self.yaw_pid = PIDController(Kp=0.5, Ki=0.0, Kd=0.1, integral_limit=0.2, integral_min=-0.2)
@@ -21,15 +21,16 @@ class FlightController:
         self.hover_throttle = 1500.0
         self.min_throttle = 1350.0
         self.max_throttle = 1700.0
-        self.max_climb_correction = 120.0
-        self.max_descent_correction = -60.0
+        self.max_climb_correction = 140.0
+        self.max_descent_correction = -120.0
 
         # iNAV deadbands (matching CLI: alt_hold_deadband = 20, pos_hold_deadband = 10)
         self.inav_thr_deadband = 20.0
         self.inav_rp_deadband = 10.0
 
-        # Arrival tolerances (normalized): 4cm vertical (0.04/3.0), 9cm/s vertical settle, 3cm horizontal (0.03/1.0)
-        self.alt_arrival_tol_norm = 0.04 / 3.0
+        # Arrival tolerances (normalized): 2.5cm enter / 4.5cm exit vertical hysteresis, 9cm/s vertical settle, 3cm horizontal (0.03/1.0)
+        self.alt_arrival_tol_norm = 0.025 / 3.0
+        self.alt_hold_exit_tol_norm = 0.045 / 3.0
         self.alt_settle_vel_norm = 0.09 / 3.0
         self.xy_arrival_tol_norm = 0.030
 
@@ -50,6 +51,8 @@ class FlightController:
         self.airborne = False
         self.takeoff_throttle = self.takeoff_start_throttle
         self.liftoff_throttle = None
+        self._alt_holding = False
+        self._last_desired_alt_norm = None
         self.reset()
 
     def reset(self):
@@ -63,6 +66,8 @@ class FlightController:
         self.airborne = False
         self.takeoff_throttle = self.takeoff_start_throttle
         self.liftoff_throttle = None
+        self._alt_holding = False
+        self._last_desired_alt_norm = None
 
     @staticmethod
     def _apply_deadband_offset(
@@ -124,9 +129,19 @@ class FlightController:
         self.yaw_pid.setpoint = desired_yaw_norm
 
         # 1. Vertical Velocity Command (Throttle around 1500 PWM)
+        if self._last_desired_alt_norm is None or abs(desired_alt_norm - self._last_desired_alt_norm) > (0.005 / 3.0):
+            self._alt_holding = False
+            self._last_desired_alt_norm = desired_alt_norm
+
         alt_error = desired_alt_norm - current_alt_norm
         thr_out = self.throttle_pid.compute(current_alt_norm, dt, enable_integral=False)
-        if abs(alt_error) <= self.alt_arrival_tol_norm:
+        if self._alt_holding:
+            if abs(alt_error) > self.alt_hold_exit_tol_norm:
+                self._alt_holding = False
+        elif abs(alt_error) <= self.alt_arrival_tol_norm:
+            self._alt_holding = True
+
+        if self._alt_holding:
             thr_corr = 0.0
         elif (alt_error > 0.0 and thr_out < 0.0) or (alt_error < 0.0 and thr_out > 0.0):
             # In iNAV NAV ALTHOLD (MID_STICK), 1500 PWM is already active 0 m/s braking;

@@ -61,7 +61,7 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertEqual(aux1, 1800)
         self.assertEqual(aux2, 1800)
 
-        # Still within arrival tolerances (<= 4cm Z and <= 3cm X/Y) -> holds at 1500 PWM
+        # Still within arrival tolerances (<= 2.5cm enter Z and <= 3cm X/Y) -> holds at 1500 PWM
         obs_near = np.array([0.42, 1.5, 0.02, -0.02, 0.0, 0.0, 101.0, 0.0, 0.0], dtype=np.float64)
         rc_near = handle_ai(obs_near, self.fc, dt=0.5, desired_shift_z=0.0, desired_shift_x=0.0, desired_shift_y=0.0)
         self.assertEqual(rc_near[:4], [1500, 1500, 1500, 1500])
@@ -93,7 +93,7 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertEqual(rc_settled[2], 1500)
 
     def test_vertical_lead_braking_prevents_overshoot_before_setpoint(self):
-        # Simulate ~0.35 m/s climb toward 0.40m target -> ~0.29s lead time (Kd/Kp=1.6/5.5) brakes at 1500 PWM by 0.34m
+        # Simulate ~0.35 m/s climb toward 0.40m target -> 0.25s lead time (Kd/Kp=3.5/14.0) brakes at 1500 PWM by 0.34m
         self.fc.reset()
         self.fc.ref_alt_norm = 0.0
         self.fc.airborne = True
@@ -104,14 +104,14 @@ class TestInferenceAltitude(unittest.TestCase):
             rc_climb = handle_ai(obs, self.fc, dt=0.20, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
         self.assertEqual(rc_climb[2], 1500)
 
-        # Modest +6cm overshoot (0.46m vs 0.40m at 0 m/s) commands gentle descent in [1440, 1480]
+        # Modest +6cm overshoot (0.46m vs 0.40m at 0 m/s) commands descent in [1380, 1480]
         self.fc.reset()
         self.fc.ref_alt_norm = 0.0
         self.fc.airborne = True
         obs_over = np.array([0.46, 1.5, 0.0, 0.0, 0.0, 0.0, 205.0, 0.0, 0.0], dtype=np.float64)
         handle_ai(obs_over, self.fc, dt=0.10, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
         rc_over = handle_ai(obs_over, self.fc, dt=0.10, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
-        self.assertGreaterEqual(rc_over[2], 1440)
+        self.assertGreaterEqual(rc_over[2], 1380)
         self.assertLessEqual(rc_over[2], 1480)
 
     def test_handle_ai_below_and_above_setpoint_deadband_offset(self):
@@ -129,7 +129,7 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertLess(rc_down[2], 1500 - int(self.fc.inav_thr_deadband))
 
     def test_climb_and_descent_velocity_bounds(self):
-        # Extreme climb command clamps to 1500 + 120 = 1620
+        # Extreme climb command clamps to 1500 + 140 = 1640
         self.fc.reset()
         self.fc.ref_alt_norm = 0.0
         high_action = np.array([2.5 / MAX_ALTITUDE, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -137,7 +137,7 @@ class TestInferenceAltitude(unittest.TestCase):
         self.assertEqual(rc[0], self.fc.hover_throttle + self.fc.max_climb_correction)
         self.assertLessEqual(rc[0], self.fc.max_throttle)
 
-        # Extreme descent command clamps to 1500 - 60 = 1440
+        # Extreme descent command clamps to 1500 - 120 = 1380
         self.fc.reset()
         self.fc.ref_alt_norm = 0.0
         low_action = np.array([0.1 / MAX_ALTITUDE, 0.0, 0.0, 0.0], dtype=np.float32)
@@ -278,13 +278,55 @@ class TestInferenceAltitude(unittest.TestCase):
             obs = np.array([alt_m, 1.5, 0.0, 0.0, 0.0, 0.0, 300.0 + idx, 0.0, 0.0], dtype=np.float64)
             rc_fast_over = handle_ai(obs, self.fc, dt=0.08, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
 
-        # +1cm overshoot while moving fast stays inside +-4cm arrival band -> holds 1500 PWM
+        # +1cm overshoot while moving fast stays inside +-2.5cm enter band -> holds 1500 PWM
         self.assertEqual(rc_fast_over[2], 1500)
 
-        # +6cm overshoot (0.46m vs 0.40m) exits +-4cm band -> active descent command
+        # +6cm overshoot (0.46m vs 0.40m) exits +-4.5cm band -> active descent command
         obs_over = np.array([0.46, 1.5, 0.0, 0.0, 0.0, 0.0, 303.0, 0.0, 0.0], dtype=np.float64)
         rc_over = handle_ai(obs_over, self.fc, dt=0.08, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
         self.assertLess(rc_over[2], 1480)
+
+    def test_vertical_arrival_hysteresis_and_setpoint_change_reset(self):
+        self.fc.reset()
+        self.fc.ref_alt_norm = 0.0
+        self.fc.airborne = True
+        shift_z = 0.40 / MAX_ALTITUDE
+
+        # Start settled at 0.46m, then descend toward 0.40m: at 0.435m (3.5cm error > 2.5cm enter) still commands descent
+        obs_high = np.array([0.46, 1.5, 0.0, 0.0, 0.0, 0.0, 700.0, 0.0, 0.0], dtype=np.float64)
+        handle_ai(obs_high, self.fc, dt=0.10, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
+        obs_mid = np.array([0.435, 1.5, 0.0, 0.0, 0.0, 0.0, 701.0, 0.0, 0.0], dtype=np.float64)
+        rc_mid = handle_ai(obs_mid, self.fc, dt=0.50, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertLess(rc_mid[2], 1480)
+
+        # Crossing into +-2.5cm (0.42m) latches 1500 PWM hold
+        obs_in = np.array([0.42, 1.5, 0.0, 0.0, 0.0, 0.0, 702.0, 0.0, 0.0], dtype=np.float64)
+        rc_in = handle_ai(obs_in, self.fc, dt=0.50, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertEqual(rc_in[2], 1500)
+
+        # Hover breath back to 0.435m (3.5cm <= 4.5cm exit band) stays calmly locked at 1500 PWM
+        obs_breath = np.array([0.435, 1.5, 0.0, 0.0, 0.0, 0.0, 703.0, 0.0, 0.0], dtype=np.float64)
+        rc_breath = handle_ai(obs_breath, self.fc, dt=0.50, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertEqual(rc_breath[2], 1500)
+
+        # Drifting past +-4.5cm (0.45m) exits hold and commands descent
+        obs_exit = np.array([0.45, 1.5, 0.0, 0.0, 0.0, 0.0, 704.0, 0.0, 0.0], dtype=np.float64)
+        rc_exit = handle_ai(obs_exit, self.fc, dt=0.50, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertLess(rc_exit[2], 1480)
+
+        # Re-enter hold at 0.40m, then step desired_shift_z down by -5cm -> immediately clears hold and commands descent
+        obs_at = np.array([0.40, 1.5, 0.0, 0.0, 0.0, 0.0, 705.0, 0.0, 0.0], dtype=np.float64)
+        rc_locked = handle_ai(obs_at, self.fc, dt=0.50, desired_shift_z=shift_z, desired_shift_x=0.0, desired_shift_y=0.0)
+        self.assertEqual(rc_locked[2], 1500)
+        rc_step_down = handle_ai(
+            obs_at,
+            self.fc,
+            dt=0.50,
+            desired_shift_z=shift_z - (0.05 / MAX_ALTITUDE),
+            desired_shift_x=0.0,
+            desired_shift_y=0.0,
+        )
+        self.assertLess(rc_step_down[2], 1480)
 
     def test_stationary_hover_holds_neutral_pitch_near_front_wall(self):
         # Stationary hover (desired_shift_x/y == 0) holds Roll/Pitch at 1500 PWM even near a front wall,

@@ -174,7 +174,7 @@ class TestFCBaroMSP(unittest.TestCase):
             nav, dbg, att, sens, mode, fc_alt = fc.read_flight_debug()
         self.assertEqual(nav, [1, 3, 0, 1, 0, 19, 0])
         self.assertEqual(dbg, [-10, 5, 1, 2])
-        self.assertEqual(att, [-1.2, 2.4])
+        self.assertEqual(att, [-1.2, 2.4, 19.0])
         self.assertEqual(sens, 179)
         self.assertEqual(mode, 524288)
         self.assertEqual(fc_alt, 0.41)
