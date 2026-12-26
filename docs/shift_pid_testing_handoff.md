@@ -477,6 +477,20 @@ When reading [`logs/inference.log`](file:///home/rodion/projects/drone-control-c
   - Scaled `roll_pid`/`pitch_pid` to `Kp=4.0, Kd=0.8` with `max_rp_correction=150.0` (`[1350, 1650]`, `~14.3 cm/s` max in iNAV `CRUISE` `nav_manual_speed = 50`) and added horizontal anti-reversal braking (`1500 PWM`) so `5–10 cm` shift taps produce responsive, damped motion without deadband-reversal kicks.
 - **Validation Status:** Local unit tests passed; awaiting on-device Raspberry Pi Zero 2 W Stage 1 verification (`ez_enabled = OFF`, `rc_expo = 0`, props-OFF sign check, and tethered Stage 1A/1B flights).
 
+### Entry 22 — PMW3901 Init Retry & Airborne Stall Watchdog (`sensor_real.py`) (2026-12-26)
+- **Files / Config Modified:**
+  - [`services/drone-sensors/sensor_real.py`](file:///home/rodion/projects/drone-control-center/services/drone-sensors/sensor_real.py) (`_init_flow()`, `_read_flow_diagnostics()`, airborne stall watchdog in `_poll_flow_loop()`, rate-limited poll error logging)
+  - [`tests/test_sensor_tof.py`](file:///home/rodion/projects/drone-control-center/tests/test_sensor_tof.py) (`TestSensorOpticalFlowRecovery`)
+  - [`DESIGN.md`](file:///home/rodion/projects/drone-control-center/DESIGN.md) & [`docs/shift_pid_testing_handoff.md`](file:///home/rodion/projects/drone-control-center/docs/shift_pid_testing_handoff.md)
+- **Bench & Flight Observations (`2026-12-26 15:27:45` & `15:36:08`):**
+  - **Restart `0x00/0x00` Failure (`15:27:45`):** After `systemctl restart drone-sensors`, single-shot `pmw3901.PMW3901()` failed once with `Invalid Product ID or Revision for PMW3901: 0x00/0x00`, leaving `self.flow = None` while `drone-sensors` still reported a green heartbeat and streamed `(0, 0)` flow.
+  - **Silent Airborne Zero-Flow (`15:36:08`):** Even after `Optical Flow initialized` at `15:34:54`, [`logs/inference.log`](file:///home/rodion/projects/drone-control-center/logs/inference.log) and [`logs/fc.log`](file:///home/rodion/projects/drone-control-center/logs/fc.log) showed `0.0, 0.0` flow (`dbg=[0, 0, 0, 0]`) across the entire flight while `logs/sensor.log` remained `0` bytes because `_poll_flow_loop()` swallowed all exceptions silently.
+  - **Props-OFF Verification (`15:40–15:46`):** Standalone PMW3901 check confirmed `ID=0x49`, `SQUAL=116–127`, `RawSum=85–97`, live `dx/dy`, and live SHM updates across both disarmed and props-OFF armed (`a` → `d`) checks.
+- **Adjustments Made:**
+  - Added `_init_flow()` with `PMW3901_INIT_RETRIES = 3` (closing any prior `spi_dev` before re-opening and re-applying `max_speed_hz = 500000`), plus periodic `2.0 s` recovery if `self.flow is None`.
+  - Added `_read_flow_diagnostics()` and an airborne stall watchdog (`AIRBORNE_FLOW_STALL_TIMEOUTS = 16` consecutive `RuntimeError` timeouts while `altitude >= 0.08 m`) that logs `id`/`squal`/`raw_sum` to `logs/sensor.log` and auto-reinitializes PMW3901, plus 1 Hz rate-limited logging for unexpected SPI errors.
+- **Validation Status:** Local unit tests passed; awaiting on-device Raspberry Pi verification.
+
 ---
 
 ## 7. Deferred Backlog & Next Major Stages

@@ -31,6 +31,12 @@ VL53L1X_RESULT_OSC_CALIBRATE_VAL = 0x00DE
 VL53L1X_TIMING_BUDGET_MS = 33
 VL53L1X_INTER_MEASUREMENT_MS = 35
 
+PMW3901_SPI_MAX_SPEED_HZ = 500000
+PMW3901_INIT_RETRIES = 3
+PMW3901_INIT_RETRY_DELAY_S = 0.15
+AIRBORNE_FLOW_WATCHDOG_ALT_M = 0.08
+AIRBORNE_FLOW_STALL_TIMEOUTS = 16
+
 
 def set_vl53l1x_inter_measurement_ms(sensor, period_ms: int) -> int:
     """Configure VL53L1X SYSTEM__INTERMEASUREMENT_PERIOD (0x006C) using ST ULD formula."""
@@ -160,19 +166,63 @@ class SensorReal:
                 self.logger.error(f"Failed to init Front-Sensor: {e}")
 
             # Initialize Optical Flow
-            try:
-                self.flow = pmw3901.PMW3901(spi_cs_gpio=SPI_CS_PIN)
-                self.flow.set_rotation(0)
-                if hasattr(self.flow, "spi_dev") and self.flow.spi_dev is not None:
-                    self.flow.spi_dev.max_speed_hz = 500000
-                    self.logger.info(f"Optical Flow initialized (SPI max_speed_hz={self.flow.spi_dev.max_speed_hz}).")
-                else:
-                    self.logger.info("Optical Flow initialized.")
-            except Exception as e:
-                self.logger.error(f"Failed to init Optical Flow: {e}")
+            self._init_flow()
 
         except Exception as e:
             self.logger.critical(f"Hardware Initialization Error: {e}")
+
+    def _init_flow(
+        self,
+        max_attempts: int = PMW3901_INIT_RETRIES,
+        retry_delay: float = PMW3901_INIT_RETRY_DELAY_S,
+    ) -> bool:
+        """Initializes (or re-initializes) PMW3901 optical flow with retries and SPI speed cap."""
+        if self.flow is not None and hasattr(self.flow, "spi_dev") and self.flow.spi_dev is not None:
+            try:
+                self.flow.spi_dev.close()
+            except Exception:
+                pass
+        self.flow = None
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                flow = pmw3901.PMW3901(spi_cs_gpio=SPI_CS_PIN)
+                flow.set_rotation(0)
+                if hasattr(flow, "spi_dev") and flow.spi_dev is not None:
+                    flow.spi_dev.max_speed_hz = PMW3901_SPI_MAX_SPEED_HZ
+                    self.logger.info(
+                        f"Optical Flow initialized (attempt {attempt}/{max_attempts}, "
+                        f"SPI max_speed_hz={flow.spi_dev.max_speed_hz})."
+                    )
+                else:
+                    self.logger.info(f"Optical Flow initialized (attempt {attempt}/{max_attempts}).")
+                self.flow = flow
+                return True
+            except Exception as e:
+                log_fn = self.logger.error if attempt == max_attempts else self.logger.warning
+                log_fn(f"Failed to init Optical Flow (attempt {attempt}/{max_attempts}): {e}")
+                self.flow = None
+                if attempt < max_attempts and retry_delay > 0.0:
+                    time.sleep(retry_delay)
+        return False
+
+    def _read_flow_diagnostics(self) -> str:
+        """Best-effort PMW3901 register diagnostics for stall logging (never raises)."""
+        if self.flow is None:
+            return "flow=None"
+        parts = []
+        try:
+            chip_id, rev = self.flow.get_id()
+            parts.append(f"id=0x{chip_id:02x}/0x{rev:02x}")
+        except Exception as e:
+            parts.append(f"id=err({e})")
+        if hasattr(self.flow, "_read"):
+            try:
+                parts.append(f"squal={self.flow._read(0x07)}")
+                parts.append(f"raw_sum={self.flow._read(0x08)}")
+            except Exception:
+                pass
+        return " ".join(parts)
 
     def _poll_tof_loop(self):
         """Dedicated I2C polling loop for downward (altitude) and forward ToF sensors."""
@@ -221,6 +271,9 @@ class SensorReal:
     def _poll_flow_loop(self):
         """Dedicated SPI polling loop for PMW3901 optical flow displacement & velocity."""
         warmup_end = time.time() + 5.0
+        consecutive_airborne_timeouts = 0
+        last_flow_err_log = 0.0
+        last_flow_retry_time = 0.0
 
         while not self.stop_thread:
             current_time = time.time()
@@ -230,6 +283,7 @@ class SensorReal:
             if self.flow:
                 try:
                     motion = self.flow.get_motion(timeout=0.025)
+                    consecutive_airborne_timeouts = 0
                     if motion is not None and current_time > warmup_end:
                         dx, dy = motion
                         if abs(dx) > self.MAX_FLOW_STEP_PX or abs(dy) > self.MAX_FLOW_STEP_PX:
@@ -284,14 +338,42 @@ class SensorReal:
                                 self.shift_x = 0.0
                                 self.shift_y = 0.0
                     time.sleep(0.01)
-                except (RuntimeError, Exception):
+                except RuntimeError:
                     with self.lock:
                         self.vel_x_norm *= (1.0 - self.ALPHA_VEL)
                         self.vel_y_norm *= (1.0 - self.ALPHA_VEL)
                         self.filtered_dx = 0.0
                         self.filtered_dy = 0.0
+                        cur_alt = self.altitude
+                    if current_time > warmup_end and cur_alt >= AIRBORNE_FLOW_WATCHDOG_ALT_M:
+                        consecutive_airborne_timeouts += 1
+                        if consecutive_airborne_timeouts >= AIRBORNE_FLOW_STALL_TIMEOUTS:
+                            diag = self._read_flow_diagnostics()
+                            self.logger.warning(
+                                f"Optical flow stalled airborne ({consecutive_airborne_timeouts} timeouts, "
+                                f"alt={cur_alt:.3f}m, {diag}); re-initializing PMW3901..."
+                            )
+                            self._init_flow(max_attempts=2, retry_delay=0.05)
+                            consecutive_airborne_timeouts = 0
+                    else:
+                        consecutive_airborne_timeouts = 0
+                except Exception as e:
+                    consecutive_airborne_timeouts = 0
+                    with self.lock:
+                        self.vel_x_norm *= (1.0 - self.ALPHA_VEL)
+                        self.vel_y_norm *= (1.0 - self.ALPHA_VEL)
+                        self.filtered_dx = 0.0
+                        self.filtered_dy = 0.0
+                    if current_time - last_flow_err_log >= 1.0:
+                        last_flow_err_log = current_time
+                        self.logger.warning(f"Optical flow poll error: {type(e).__name__}: {e}")
+                    time.sleep(0.01)
             else:
-                time.sleep(0.01)
+                consecutive_airborne_timeouts = 0
+                if current_time - last_flow_retry_time >= 2.0:
+                    last_flow_retry_time = current_time
+                    self._init_flow(max_attempts=1, retry_delay=0.0)
+                time.sleep(0.05)
 
     def reset_shifts(self):
         with self.lock:
